@@ -55,13 +55,48 @@ pub enum SequenceKind {
 }
 
 impl EscapeSequence {
-    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     pub(crate) fn new(kind: SequenceKind, bytes: Vec<u8>, truncated: bool) -> Self {
         EscapeSequence {
             kind,
             bytes,
             truncated,
         }
+    }
+
+    /// Creates a sequence from its bytes, for example to test a [`Query`](crate::query::Query).
+    ///
+    /// Returns `None` unless `bytes` are one whole sequence, with the terminator of a string.
+    ///
+    /// ```
+    /// use crossterm::{
+    ///     event::EscapeSequence,
+    ///     query::{CursorPosition, Query},
+    /// };
+    ///
+    /// let reply = EscapeSequence::from_bytes(b"\x1B[20;10R").unwrap();
+    /// assert_eq!(CursorPosition.parse(&reply), Some((9, 19)));
+    /// ```
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (kind, rest) = match bytes {
+            [0x1B, b'[', rest @ ..] => (SequenceKind::Csi, rest),
+            [0x1B, b'O', rest @ ..] => (SequenceKind::Ss3, rest),
+            [0x1B, b']', rest @ ..] => (SequenceKind::Osc, rest),
+            [0x1B, b'P', rest @ ..] => (SequenceKind::Dcs, rest),
+            [0x1B, b'_', rest @ ..] => (SequenceKind::Apc, rest),
+            [0x1B, b'^', rest @ ..] => (SequenceKind::Pm, rest),
+            [0x1B, b'X', rest @ ..] => (SequenceKind::Sos, rest),
+            _ => return None,
+        };
+        let is_whole = match (kind, rest) {
+            (SequenceKind::Csi | SequenceKind::Ss3, [params @ .., 0x40..=0x7E]) => {
+                params.iter().all(|byte| (0x20..=0x3F).contains(byte))
+            }
+            (SequenceKind::Csi | SequenceKind::Ss3, _) => false,
+            (SequenceKind::Osc, [contents @ .., 0x07]) => !contents.contains(&0x1B),
+            (_, [contents @ .., 0x1B, b'\\']) => !contents.contains(&0x1B),
+            _ => false,
+        };
+        is_whole.then(|| Self::new(kind, bytes.to_vec(), false))
     }
 
     /// The kind of sequence.
@@ -92,5 +127,39 @@ impl EscapeSequence {
     /// Whether the end is missing, because the sequence was too long or its end never arrived.
     pub fn is_truncated(&self) -> bool {
         self.truncated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case(b"\x1B[?2031;2$y", SequenceKind::Csi, b"?2031;2$y")]
+    #[case(b"\x1BOP", SequenceKind::Ss3, b"P")]
+    #[case(b"\x1B]11;rgb:1/2/3\x07", SequenceKind::Osc, b"11;rgb:1/2/3")]
+    #[case(b"\x1BP>|kitty\x1B\\", SequenceKind::Dcs, b">|kitty")]
+    fn from_bytes_accepts_whole_sequences(
+        #[case] bytes: &[u8],
+        #[case] kind: SequenceKind,
+        #[case] payload: &[u8],
+    ) {
+        let sequence = EscapeSequence::from_bytes(bytes).unwrap();
+        assert_eq!(sequence.kind(), kind);
+        assert_eq!(sequence.payload(), payload);
+        assert_eq!(sequence.as_bytes(), bytes);
+    }
+
+    #[rstest]
+    #[case::text(b"a")]
+    #[case::unfinished_csi(b"\x1B[?2031")]
+    #[case::unfinished_string(b"\x1B]11;rgb:1/2/3")]
+    #[case::two_sequences(b"\x1B[1;1R\x1B[1;1R")]
+    #[case::two_strings(b"\x1B]10;a\x1B\\\x1B]11;b\x1B\\")]
+    #[case::text_after_sequence(b"\x1B[1;1Rx")]
+    fn from_bytes_rejects_anything_else(#[case] bytes: &[u8]) {
+        assert_eq!(EscapeSequence::from_bytes(bytes), None);
     }
 }
