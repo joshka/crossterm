@@ -1,3 +1,5 @@
+use crate::event::Event;
+
 #[cfg(doc)]
 use super::{KeyEventKind, KeyboardEnhancementFlags, poll_with, read_with, try_read_with};
 
@@ -101,5 +103,10 @@ impl ReadOptions {
     #[must_use]
     pub const fn with_key_releases() -> Self {
         Self { key_releases: true }
+    }
+
+    /// Returns whether to hand the event to the app.
+    pub(crate) fn includes(self, event: &Event) -> bool {
+        self.key_releases || !matches!(event, Event::Key(key) if key.is_release())
     }
 }
