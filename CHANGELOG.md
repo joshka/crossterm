@@ -51,6 +51,8 @@
 - Add `Event::Unknown` for escape sequences that crossterm has no event for, on Unix (#834). Apps can
   now send their own queries and read the replies with `event::read` or `EventStream`, and support
   protocols that crossterm doesn't know. Such sequences used to be dropped, or read as typed text.
+- Add the `query` module to ask the terminal questions, on Unix. An app describes a question by
+  implementing `query::Query`, and `QueryBatch` sends several with one timeout.
 
 ## Changed ⚙️
 
@@ -77,6 +79,9 @@
 - Fix `EventStream` waking the first task that polled it instead of the latest one (#1174).
 - Fix terminal replies on Unix being read as typed text, such as color, clipboard and version replies.
 - Fix Alt+[ and Alt+O on Unix swallowing the next key. They are now reported after 100 ms.
+- Fix `cursor::position` and `terminal::supports_keyboard_enhancement` timing out on Unix while another
+  thread is blocked in `event::read`, or while an `EventStream` waits for input (#763).
+- Fix a late reply to one `cursor::position` call on Unix being returned by the next one.
 - Free the memory used by a large paste on Unix once it has been read.
 - Fix dropping an `EventStream` sometimes leaving its thread waiting for input. Until the next key
   press, `EventStream::new` hung and `event::poll` returned `false`.

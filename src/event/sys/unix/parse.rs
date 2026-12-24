@@ -1,8 +1,8 @@
 use std::io;
 
 use crate::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, KeyboardEnhancementFlags,
-    MediaKeyCode, ModifierKeyCode, MouseButton, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MediaKeyCode,
+    ModifierKeyCode, MouseButton, MouseEvent, MouseEventKind,
 };
 
 use crate::event::internal::InternalEvent;
@@ -183,10 +183,8 @@ pub(crate) fn parse_csi(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
         b'Q' => Some(Event::Key(KeyCode::F(2).into())),
         b'S' => Some(Event::Key(KeyCode::F(4).into())),
         b'?' => match buffer[buffer.len() - 1] {
-            b'u' => return parse_csi_keyboard_enhancement_flags(buffer),
-            b'c' => return parse_csi_primary_device_attributes(buffer),
-            // A final byte we have no parser for still ends the sequence.
-            // Returning Ok(None) here wedges the reader and swallows later input (#1104).
+            // Replies to queries, and other reports that have no event of their own. Returning
+            // Ok(None) here wedges the reader and swallows later input (#1104).
             0x40..=0x7E => return Err(could_not_parse_event_error()),
             _ => None,
         },
@@ -209,7 +207,8 @@ pub(crate) fn parse_csi(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
                         b'M' => return parse_csi_rxvt_mouse(buffer),
                         b'~' => return parse_csi_special_key_code(buffer),
                         b'u' => return parse_csi_u_encoded_key_code(buffer),
-                        b'R' => return parse_csi_cursor_position(buffer),
+                        // A cursor position reply. Shift+F3 and so on look the same.
+                        b'R' => return Err(could_not_parse_event_error()),
                         _ => return parse_csi_modifier_key_code(buffer),
                     }
                 }
@@ -244,51 +243,6 @@ fn modifier_and_kind_parsed(iter: &mut dyn Iterator<Item = &str>) -> io::Result<
     } else {
         Ok((modifier_mask, 1))
     }
-}
-
-pub(crate) fn parse_csi_cursor_position(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
-    // ESC [ Cy ; Cx R
-    //   Cy - cursor row number (starting from 1)
-    //   Cx - cursor column number (starting from 1)
-    assert!(buffer.starts_with(b"\x1B[")); // ESC [
-    assert!(buffer.ends_with(b"R"));
-
-    let s = std::str::from_utf8(&buffer[2..buffer.len() - 1])
-        .map_err(|_| could_not_parse_event_error())?;
-
-    let mut split = s.split(';');
-
-    let y = next_parsed::<u16>(&mut split)?.saturating_sub(1);
-    let x = next_parsed::<u16>(&mut split)?.saturating_sub(1);
-
-    Ok(Some(InternalEvent::CursorPosition(x, y)))
-}
-
-fn parse_csi_keyboard_enhancement_flags(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
-    // ESC [ ? flags u
-    assert!(buffer.starts_with(b"\x1B[?")); // ESC [ ?
-    assert!(buffer.ends_with(b"u"));
-
-    let s = std::str::from_utf8(&buffer[3..buffer.len() - 1])
-        .map_err(|_| could_not_parse_event_error())?;
-    let bits = next_parsed::<u32>(&mut s.split(';'))?;
-
-    // Drops flags crossterm doesn't support yet, such as 16 (report associated text).
-    let flags = KeyboardEnhancementFlags::from_bits_truncate(bits as u8);
-
-    Ok(Some(InternalEvent::KeyboardEnhancementFlags(flags)))
-}
-
-fn parse_csi_primary_device_attributes(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
-    // ESC [ 64 ; attr1 ; attr2 ; ... ; attrn ; c
-    assert!(buffer.starts_with(b"\x1B[?"));
-    assert!(buffer.ends_with(b"c"));
-
-    // This is a stub for parsing the primary device attributes. This response is not
-    // exposed in the crossterm API so we don't need to parse the individual attributes yet.
-    // See <https://vt100.net/docs/vt510-rm/DA1.html>
-
-    Ok(Some(InternalEvent::PrimaryDeviceAttributes))
 }
 
 fn parse_modifiers(mask: u8) -> KeyModifiers {
@@ -951,12 +905,6 @@ mod tests {
         // The main purpose of this test is to check if we're passing
         // correct slice to other parse_ functions.
 
-        // parse_csi_cursor_position
-        assert_eq!(
-            parse_event(b"\x1B[20;10R", false).unwrap(),
-            Some(InternalEvent::CursorPosition(9, 19))
-        );
-
         // parse_csi
         assert_eq!(
             parse_event(b"\x1B[D", false).unwrap(),
@@ -1041,14 +989,6 @@ mod tests {
             Some(InternalEvent::Event(Event::Key(
                 KeyEvent::from(KeyCode::Enter).with_state(KeyEventState::KEYPAD)
             ))),
-        );
-    }
-
-    #[test]
-    fn test_parse_csi_cursor_position() {
-        assert_eq!(
-            parse_csi_cursor_position(b"\x1B[20;10R").unwrap(),
-            Some(InternalEvent::CursorPosition(9, 19))
         );
     }
 
@@ -1737,33 +1677,5 @@ mod tests {
             r.is_err(),
             "finished unrecognised CSI ? sequence must be Err, got {r:?}"
         );
-    }
-
-    #[rstest]
-    #[case("0", KeyboardEnhancementFlags::empty())]
-    #[case("8", KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES)]
-    #[case("15", KeyboardEnhancementFlags::all())]
-    #[case::ignores_unsupported_16("24", KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES)]
-    #[case::ignores_future_flags("257", KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)]
-    #[case::ignores_extra_parameters(
-        "8;1",
-        KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
-    )]
-    fn test_parse_csi_keyboard_enhancement_flags(
-        #[case] reply: &str,
-        #[case] expected: KeyboardEnhancementFlags,
-    ) {
-        assert_eq!(
-            parse_event(format!("\x1B[?{reply}u").as_bytes(), false).unwrap(),
-            Some(InternalEvent::KeyboardEnhancementFlags(expected)),
-        );
-    }
-
-    #[rstest]
-    #[case::missing("")]
-    #[case::not_a_number("x")]
-    fn test_parse_csi_keyboard_enhancement_flags_rejects_malformed_reply(#[case] reply: &str) {
-        // The `u` ends the sequence, so waiting for more bytes would swallow the following input.
-        assert!(parse_event(format!("\x1B[?{reply}u").as_bytes(), false).is_err());
     }
 }

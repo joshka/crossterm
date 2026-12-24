@@ -10,6 +10,7 @@
 
 use std::{
     collections::VecDeque,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -41,6 +42,10 @@ const MAX_CONTROL_LEN: usize = 4 * 1024;
 /// The most bytes kept of a string, such as a clipboard reply. The rest is read and dropped.
 const MAX_STRING_LEN: usize = 1024 * 1024;
 
+/// Whether a query is waiting for its reply. An unfinished sequence is then more likely to be a reply
+/// that was split than a key, so it's held until the query is done.
+pub(crate) static EXPECTING_REPLY: AtomicBool = AtomicBool::new(false);
+
 #[derive(Debug)]
 pub(crate) struct Parser {
     /// The bytes of the event in progress, up to the limit for its kind.
@@ -50,6 +55,9 @@ pub(crate) struct Parser {
     framing: bool,
     /// When the last byte arrived.
     last_input: Instant,
+    /// When to start counting the time that an unfinished sequence is held.
+    held_from: Instant,
+    expecting_reply: &'static AtomicBool,
     /// Parsed events, and others that must keep their place among them, such as a resize.
     pub(crate) internal_events: VecDeque<InternalEvent>,
 }
@@ -61,6 +69,8 @@ impl Default for Parser {
             framer: Framer::default(),
             framing: false,
             last_input: Instant::now(),
+            held_from: Instant::now(),
+            expecting_reply: &EXPECTING_REPLY,
             // One read is 1024 bytes, and a sequence is about 8 bytes long.
             internal_events: VecDeque::with_capacity(128),
         }
@@ -79,6 +89,7 @@ impl Parser {
         }
         let typed = now.saturating_duration_since(self.last_input) >= KEY_DELAY;
         self.last_input = now;
+        self.held_from = now;
         if let [byte @ (0x03 | 0x1A | 0x1C)] = *buffer {
             // Ctrl+C, Ctrl+Z or Ctrl+\. Let people quit while a reply is unfinished.
             if typed && !more && self.framing && self.is_reply() {
@@ -98,12 +109,13 @@ impl Parser {
         if self.framer.kind() == Some(Kind::BracketedPaste) {
             return None;
         }
-        let delay = if self.may_be_keys() {
+        let is_esc = self.buffer == [0x1B];
+        let delay = if is_esc || (self.may_be_keys() && !self.expects_reply()) {
             KEY_DELAY
         } else {
             REPLY_DELAY
         };
-        Some(self.last_input + delay)
+        Some(self.held_from + delay)
     }
 
     /// Gives up on a sequence whose end hasn't arrived in time.
@@ -117,8 +129,16 @@ impl Parser {
     fn release_expired_at(&mut self, now: Instant) {
         // Releasing a sequence as keys can start another one.
         while self.deadline().is_some_and(|deadline| now >= deadline) {
+            if self.buffer != [0x1B] && self.expects_reply() {
+                self.held_from = now;
+                return;
+            }
             self.release();
         }
+    }
+
+    fn expects_reply(&self) -> bool {
+        self.expecting_reply.load(Ordering::SeqCst)
     }
 
     fn push_all(&mut self, bytes: &[u8], more: bool) {
@@ -142,7 +162,7 @@ impl Parser {
         match step {
             Step::Pending => {
                 self.keep(byte);
-                if self.buffer == [0x1B] && !more {
+                if self.buffer == [0x1B] && !more && !self.expects_reply() {
                     self.release();
                 }
             }
@@ -359,7 +379,10 @@ mod tests {
                 )))),
             ),
             (b"\x1B[I", Some(InternalEvent::Event(Event::FocusGained))),
-            (b"\x1B[12;40R", Some(InternalEvent::CursorPosition(39, 11))),
+            (
+                b"\x1B[12;40R",
+                Some(unknown(SequenceKind::Csi, b"\x1B[12;40R", false)),
+            ),
             (
                 b"\x1B[1;x",
                 Some(unknown(SequenceKind::Csi, b"\x1B[1;x", false)),
@@ -545,6 +568,45 @@ mod tests {
         // `ESC ESC \` still ends the string.
         assert_eq!(parser.next(), Some(unknown(kind, &finished, false)));
         assert_eq!(parser.next(), None);
+    }
+
+    /// A slow connection can split a reply anywhere, even after the `ESC`.
+    #[test]
+    fn split_reply_is_held_while_a_query_waits() {
+        static EXPECTING: AtomicBool = AtomicBool::new(true);
+        let mut parser = Parser {
+            expecting_reply: &EXPECTING,
+            ..Parser::default()
+        };
+        let mut now = Instant::now();
+        let reply = b"\x1B]11;rgb:0/0/0\x1B\\";
+
+        for (index, byte) in reply.iter().enumerate() {
+            parser.advance_at(&[*byte], false, now);
+            now += if index == 0 {
+                KEY_DELAY / 2
+            } else {
+                3 * REPLY_DELAY
+            };
+            parser.release_expired_at(now);
+        }
+
+        let expected = unknown(SequenceKind::Osc, reply, false);
+        assert_eq!(parser.collect::<Vec<_>>(), [expected]);
+
+        let mut parser = Parser {
+            expecting_reply: &EXPECTING,
+            ..Parser::default()
+        };
+        parser.advance_at(b"\x1B", false, now);
+        assert_eq!(parser.next(), None);
+        parser.release_expired_at(now + KEY_DELAY);
+        assert_eq!(parser.next(), keys(&[KeyCode::Esc.into()]).pop());
+
+        parser.advance_at(b"\x1B]", false, now);
+        EXPECTING.store(false, Ordering::SeqCst);
+        parser.release_expired_at(now + KEY_DELAY);
+        assert_eq!(parser.next(), keys(&[KeyEvent::alt(']')]).pop());
     }
 
     #[test]

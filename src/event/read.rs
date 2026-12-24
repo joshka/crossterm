@@ -1,526 +1,347 @@
-use std::{collections::vec_deque::VecDeque, io, time::Duration};
+//! Shares one event source between everything that waits for input.
 
-#[cfg(unix)]
-use crate::event::source::unix::UnixInternalEventSource;
-#[cfg(windows)]
-use crate::event::source::windows::WindowsEventSource;
-#[cfg(feature = "event-stream")]
-use crate::event::sys::Waker;
-use crate::event::{
-    filter::Filter, internal::InternalEvent, source::EventSource, timeout::PollTimeout,
+use std::{
+    collections::VecDeque,
+    io,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
-/// Can be used to read `InternalEvent`s.
-pub(crate) struct InternalEventReader {
-    events: VecDeque<InternalEvent>,
-    source: Option<Box<dyn EventSource>>,
-    skipped_events: Vec<InternalEvent>,
+use parking_lot::{Condvar, Mutex};
+
+#[cfg(unix)]
+use crate::event::source::unix::UnixInternalEventSource as Source;
+#[cfg(windows)]
+use crate::event::source::windows::WindowsEventSource as Source;
+#[cfg(feature = "event-stream")]
+use crate::event::sys::Waker;
+use crate::event::{Event, internal::InternalEvent, source::EventSource, timeout::PollTimeout};
+use crate::query::PendingReplies;
+
+/// The reader for the terminal. There can be only one, because input can't be read twice.
+pub(crate) fn event_reader() -> &'static EventReader {
+    static EVENT_READER: OnceLock<EventReader> = OnceLock::new();
+    EVENT_READER.get_or_init(|| {
+        let source = Source::new().ok();
+        EventReader::new(source.map(|source| Box::new(source) as Box<dyn EventSource>))
+    })
 }
 
-impl Default for InternalEventReader {
-    fn default() -> Self {
-        #[cfg(windows)]
-        let source = WindowsEventSource::new();
-        #[cfg(unix)]
-        let source = UnixInternalEventSource::new();
-
-        let source = source.ok().map(|x| Box::new(x) as Box<dyn EventSource>);
-
-        InternalEventReader {
-            source,
-            events: VecDeque::with_capacity(32),
-            skipped_events: Vec::with_capacity(32),
-        }
-    }
-}
-
-impl InternalEventReader {
-    /// Returns a `Waker` allowing to wake/force the `poll` method to return `Ok(false)`.
+/// Reads events for several threads at once.
+///
+/// Only one thread at a time can wait for the terminal. It hands what it reads to whoever wants it:
+/// events go to a queue, and replies to the query that is waiting for them. The other threads wait
+/// for `changed`. This way a query works while another thread is blocked in `read`, or while an
+/// `EventStream` waits for input (#763).
+pub(crate) struct EventReader {
+    source: Mutex<Option<Box<dyn EventSource>>>,
     #[cfg(feature = "event-stream")]
-    pub(crate) fn waker(&self) -> Waker {
-        self.source.as_ref().expect("reader source not set").waker()
-    }
+    waker: Option<Waker>,
+    state: Mutex<State>,
+    /// Notified after the source was read, when `state` has changed and the source is free.
+    changed: Condvar,
+}
 
-    /// Polls for an `InternalEvent` that matches the filter within the given duration.
-    ///
-    /// `None` waits until an event is available, and so does a timeout too long for
-    /// [`PollTimeout`].
-    pub(crate) fn poll<F>(&mut self, timeout: Option<Duration>, filter: &F) -> io::Result<bool>
-    where
-        F: Filter,
-    {
-        for event in &self.events {
-            if filter.eval(event) {
-                return Ok(true);
-            }
-        }
+/// What was read, and not used yet.
+#[derive(Default)]
+pub(crate) struct State {
+    pub(crate) events: VecDeque<Event>,
+    pub(crate) replies: PendingReplies,
+}
 
-        let event_source = match self.source.as_mut() {
-            Some(source) => source,
-            None => return Err(std::io::Error::other("Failed to initialize input reader")),
-        };
-
-        let poll_timeout = PollTimeout::new(timeout);
-
-        loop {
-            let maybe_event = match event_source.try_read(poll_timeout.leftover()) {
-                Ok(None) => None,
-                Ok(Some(event)) => {
-                    if filter.eval(&event) {
-                        Some(event)
-                    } else {
-                        self.skipped_events.push(event);
-                        None
-                    }
-                }
-                Err(e) => {
-                    if e.kind() == io::ErrorKind::Interrupted {
-                        return Ok(false);
-                    }
-
-                    return Err(e);
-                }
-            };
-
-            if poll_timeout.elapsed() || maybe_event.is_some() {
-                self.events.extend(self.skipped_events.drain(..));
-
-                if let Some(event) = maybe_event {
-                    self.events.push_front(event);
-                    return Ok(true);
-                }
-
-                return Ok(false);
-            }
+impl EventReader {
+    pub(crate) fn new(source: Option<Box<dyn EventSource>>) -> Self {
+        EventReader {
+            #[cfg(feature = "event-stream")]
+            waker: source.as_ref().map(|source| source.waker()),
+            source: Mutex::new(source),
+            state: Mutex::default(),
+            changed: Condvar::new(),
         }
     }
 
-    /// Blocks the thread until a valid `InternalEvent` can be read.
+    /// Waits until there is an event, and returns whether there is one.
     ///
-    /// Internally, we use `try_read`, which buffers the events that do not fulfill the filter
-    /// conditions to prevent stalling the thread in an infinite loop.
-    pub(crate) fn read<F>(&mut self, filter: &F) -> io::Result<InternalEvent>
-    where
-        F: Filter,
-    {
-        // blocks the thread until a valid event is found
-        loop {
-            if let Some(event) = self.try_read(filter) {
-                return Ok(event);
-            }
-
-            let _ = self.poll(None, filter)?;
-        }
+    /// `None` waits forever, and so does a timeout too long for [`PollTimeout`].
+    pub(crate) fn poll(&self, timeout: Option<Duration>) -> io::Result<bool> {
+        let event = self.wait_for(timeout, |state| (!state.events.is_empty()).then_some(()))?;
+        Ok(event.is_some())
     }
 
-    /// Attempts to read the first valid `InternalEvent`.
-    ///
-    /// This function checks all events in the queue, and stores events that do not match the
-    /// filter in a buffer to be added back to the queue after all items have been evaluated. We
-    /// must buffer non-fulfilling events because, if added directly back to the queue, they would
-    /// result in an infinite loop, rechecking events that have already been evaluated against the
-    /// filter.
-    pub(crate) fn try_read<F>(&mut self, filter: &F) -> Option<InternalEvent>
-    where
-        F: Filter,
-    {
-        // check all events, storing events that do not match the filter in the `skipped_events`
-        // buffer to be added back later
-        let mut skipped_events = Vec::new();
-        let mut result = None;
-        while let Some(event) = self.events.pop_front() {
-            if filter.eval(&event) {
-                result = Some(event);
-                break;
-            }
+    /// Waits until there is an event, unless [`EventReader::cancel`] is called with `cancelled`.
+    #[cfg_attr(not(feature = "event-stream"), allow(dead_code))]
+    pub(crate) fn poll_unless_cancelled(&self, cancelled: &AtomicBool) -> io::Result<()> {
+        self.wait_for(None, |state| {
+            (!state.events.is_empty() || cancelled.load(Ordering::SeqCst)).then_some(())
+        })?;
+        Ok(())
+    }
 
-            skipped_events.push(event);
-        }
+    /// Waits for an event and takes it. Returns `None` if there is none in time.
+    pub(crate) fn read(&self, timeout: Option<Duration>) -> io::Result<Option<Event>> {
+        self.wait_for(timeout, |state| state.events.pop_front())
+    }
 
-        // push all skipped events back to the event queue
-        self.events.extend(skipped_events);
+    /// Takes an event that was already read.
+    pub(crate) fn try_read(&self) -> Option<Event> {
+        self.state.lock().events.pop_front()
+    }
 
+    /// Changes the state directly.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn update<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
+        let result = change(&mut self.state.lock());
+        self.changed.notify_all();
         result
+    }
+
+    /// Ends a [`EventReader::poll_unless_cancelled`] in another thread.
+    #[cfg(feature = "event-stream")]
+    pub(crate) fn cancel(&self, cancelled: &AtomicBool) {
+        cancelled.store(true, Ordering::SeqCst);
+        if let Some(waker) = &self.waker {
+            let _ = waker.wake();
+        }
+        // Take the lock, so that a thread that has just checked `cancelled` is waiting by now.
+        self.update(|_| ());
+    }
+
+    /// Reads the terminal until `ready` returns a value or time is up.
+    pub(crate) fn wait_for<T>(
+        &self,
+        timeout: Option<Duration>,
+        mut ready: impl FnMut(&mut State) -> Option<T>,
+    ) -> io::Result<Option<T>> {
+        let timeout = PollTimeout::new(timeout);
+        let mut state = self.state.lock();
+        loop {
+            if let Some(value) = ready(&mut state) {
+                return Ok(Some(value));
+            }
+
+            // Whoever has the source needs `state` to release it. So if it's taken, that thread
+            // can't notify `changed` before this one waits for it.
+            let Some(mut source) = self.source.try_lock() else {
+                let Some(wait) = timeout.leftover() else {
+                    self.changed.wait(&mut state);
+                    continue;
+                };
+                if wait.is_zero() {
+                    return Ok(None);
+                }
+                self.changed.wait_for(&mut state, wait);
+                continue;
+            };
+            drop(state);
+            let result = match source.as_mut() {
+                Some(source) => source.try_read(timeout.leftover()),
+                None => Err(io::Error::other("Failed to initialize input reader")),
+            };
+            state = self.state.lock();
+            drop(source);
+            self.changed.notify_all();
+
+            match result {
+                // This may be for another thread, with more input behind it. Look at all of the
+                // input before giving up.
+                Ok(Some(InternalEvent::Event(event))) => state.add(event),
+                Ok(None) if timeout.elapsed() => return Ok(ready(&mut state)),
+                Ok(None) => {}
+                // The waker was used, to make a thread look at its `ready` again.
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+impl State {
+    fn add(&mut self, event: Event) {
+        if let Some(event) = self.replies.offer(event) {
+            self.events.push_back(event);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-    use std::{collections::VecDeque, time::Duration};
     #[cfg(unix)]
     use std::{io::Write, os::unix::net::UnixStream};
+    use std::{sync::Arc, thread};
 
+    use super::*;
     #[cfg(unix)]
-    use super::super::{
-        KeyCode,
-        filter::{CursorPositionFilter, EventFilter},
-        source::unix::UnixInternalEventSource,
+    use crate::{
+        event::{KeyCode, KeyEvent},
+        terminal::sys::file_descriptor::FileDesc,
     };
-    use super::{super::Event, EventSource, Filter, InternalEvent, InternalEventReader};
-    #[cfg(unix)]
-    use crate::terminal::sys::file_descriptor::FileDesc;
 
-    #[derive(Debug, Clone)]
-    pub(crate) struct InternalEventFilter;
+    const EVENT: Event = Event::Resize(10, 10);
 
-    impl Filter for InternalEventFilter {
-        fn eval(&self, _: &InternalEvent) -> bool {
-            true
+    #[test]
+    fn reading_fails_without_a_source() {
+        let reader = EventReader::new(None);
+
+        assert!(reader.poll(None).is_err());
+        assert!(reader.poll(Some(Duration::ZERO)).is_err());
+        assert!(reader.read(None).is_err());
+    }
+
+    #[test]
+    fn queued_event_needs_no_source() {
+        let reader = EventReader::new(None);
+        reader.update(|state| state.events.push_back(EVENT));
+
+        assert!(reader.poll(None).unwrap());
+        assert_eq!(reader.read(None).unwrap(), Some(EVENT));
+        assert_eq!(reader.try_read(), None);
+    }
+
+    #[test]
+    fn poll_times_out_without_events() {
+        let reader = EventReader::new(Some(Box::new(FakeSource::default())));
+
+        assert!(!reader.poll(Some(Duration::ZERO)).unwrap());
+    }
+
+    #[test]
+    fn all_events_are_read() {
+        let source = FakeSource {
+            events: [EVENT, EVENT, EVENT].into(),
+            error: None,
+        };
+        let reader = EventReader::new(Some(Box::new(source)));
+
+        assert!(reader.poll(None).unwrap());
+        assert!(reader.poll(Some(Duration::ZERO)).unwrap());
+        for _ in 0..3 {
+            assert_eq!(reader.read(None).unwrap(), Some(EVENT));
         }
+        assert!(!reader.poll(Some(Duration::ZERO)).unwrap());
     }
 
     #[test]
-    fn test_poll_fails_without_event_source() {
-        let mut reader = InternalEventReader {
-            events: VecDeque::new(),
-            source: None,
-            skipped_events: Vec::with_capacity(32),
+    fn error_is_returned_and_reading_can_continue() {
+        let source = FakeSource {
+            events: [EVENT, EVENT].into(),
+            error: Some(io::Error::other("broken")),
         };
+        let reader = EventReader::new(Some(Box::new(source)));
 
-        assert!(reader.poll(None, &InternalEventFilter).is_err());
-        assert!(
-            reader
-                .poll(Some(Duration::from_secs(0)), &InternalEventFilter)
-                .is_err()
-        );
-        assert!(
-            reader
-                .poll(Some(Duration::from_secs(10)), &InternalEventFilter)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn test_poll_returns_true_for_matching_event_in_queue_at_front() {
-        let mut reader = InternalEventReader {
-            events: vec![InternalEvent::Event(Event::Resize(10, 10))].into(),
-            source: None,
-            skipped_events: Vec::with_capacity(32),
-        };
-
-        assert!(reader.poll(None, &InternalEventFilter).unwrap());
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn test_poll_returns_true_for_matching_event_in_queue_at_back() {
-        let mut reader = InternalEventReader {
-            events: vec![
-                InternalEvent::Event(Event::Resize(10, 10)),
-                InternalEvent::CursorPosition(10, 20),
-            ]
-            .into(),
-            source: None,
-            skipped_events: Vec::with_capacity(32),
-        };
-
-        assert!(reader.poll(None, &CursorPositionFilter).unwrap());
-    }
-
-    #[test]
-    fn test_read_returns_matching_event_in_queue_at_front() {
-        const EVENT: InternalEvent = InternalEvent::Event(Event::Resize(10, 10));
-
-        let mut reader = InternalEventReader {
-            events: vec![EVENT].into(),
-            source: None,
-            skipped_events: Vec::with_capacity(32),
-        };
-
-        assert_eq!(reader.read(&InternalEventFilter).unwrap(), EVENT);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn test_read_returns_matching_event_in_queue_at_back() {
-        const CURSOR_EVENT: InternalEvent = InternalEvent::CursorPosition(10, 20);
-
-        let mut reader = InternalEventReader {
-            events: vec![InternalEvent::Event(Event::Resize(10, 10)), CURSOR_EVENT].into(),
-            source: None,
-            skipped_events: Vec::with_capacity(32),
-        };
-
-        assert_eq!(reader.read(&CursorPositionFilter).unwrap(), CURSOR_EVENT);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn test_read_does_not_consume_skipped_event() {
-        const SKIPPED_EVENT: InternalEvent = InternalEvent::Event(Event::Resize(10, 10));
-        const CURSOR_EVENT: InternalEvent = InternalEvent::CursorPosition(10, 20);
-
-        let mut reader = InternalEventReader {
-            events: vec![SKIPPED_EVENT, CURSOR_EVENT].into(),
-            source: None,
-            skipped_events: Vec::with_capacity(32),
-        };
-
-        assert_eq!(reader.read(&CursorPositionFilter).unwrap(), CURSOR_EVENT);
-        assert_eq!(reader.read(&InternalEventFilter).unwrap(), SKIPPED_EVENT);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn test_try_read_does_not_consume_skipped_event() {
-        const SKIPPED_EVENT: InternalEvent = InternalEvent::Event(Event::Resize(10, 10));
-        const CURSOR_EVENT: InternalEvent = InternalEvent::CursorPosition(10, 20);
-
-        let mut reader = InternalEventReader {
-            events: vec![SKIPPED_EVENT, CURSOR_EVENT].into(),
-            source: None,
-            skipped_events: Vec::with_capacity(32),
-        };
-
-        assert_eq!(
-            reader.try_read(&CursorPositionFilter).unwrap(),
-            CURSOR_EVENT
-        );
-        assert_eq!(
-            reader.try_read(&InternalEventFilter).unwrap(),
-            SKIPPED_EVENT
-        );
-    }
-
-    #[test]
-    fn test_poll_timeouts_if_source_has_no_events() {
-        let source = FakeSource::default();
-
-        let mut reader = InternalEventReader {
-            events: VecDeque::new(),
-            source: Some(Box::new(source)),
-            skipped_events: Vec::with_capacity(32),
-        };
-
-        assert!(
-            !reader
-                .poll(Some(Duration::from_secs(0)), &InternalEventFilter)
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn test_poll_returns_true_if_source_has_at_least_one_event() {
-        let source = FakeSource::with_events(&[InternalEvent::Event(Event::Resize(10, 10))]);
-
-        let mut reader = InternalEventReader {
-            events: VecDeque::new(),
-            source: Some(Box::new(source)),
-            skipped_events: Vec::with_capacity(32),
-        };
-
-        assert!(reader.poll(None, &InternalEventFilter).unwrap());
-        assert!(
-            reader
-                .poll(Some(Duration::from_secs(0)), &InternalEventFilter)
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn test_reads_returns_event_if_source_has_at_least_one_event() {
-        const EVENT: InternalEvent = InternalEvent::Event(Event::Resize(10, 10));
-
-        let source = FakeSource::with_events(&[EVENT]);
-
-        let mut reader = InternalEventReader {
-            events: VecDeque::new(),
-            source: Some(Box::new(source)),
-            skipped_events: Vec::with_capacity(32),
-        };
-
-        assert_eq!(reader.read(&InternalEventFilter).unwrap(), EVENT);
-    }
-
-    #[test]
-    fn test_read_returns_events_if_source_has_events() {
-        const EVENT: InternalEvent = InternalEvent::Event(Event::Resize(10, 10));
-
-        let source = FakeSource::with_events(&[EVENT, EVENT, EVENT]);
-
-        let mut reader = InternalEventReader {
-            events: VecDeque::new(),
-            source: Some(Box::new(source)),
-            skipped_events: Vec::with_capacity(32),
-        };
-
-        assert_eq!(reader.read(&InternalEventFilter).unwrap(), EVENT);
-        assert_eq!(reader.read(&InternalEventFilter).unwrap(), EVENT);
-        assert_eq!(reader.read(&InternalEventFilter).unwrap(), EVENT);
-    }
-
-    #[test]
-    fn test_poll_returns_false_after_all_source_events_are_consumed() {
-        const EVENT: InternalEvent = InternalEvent::Event(Event::Resize(10, 10));
-
-        let source = FakeSource::with_events(&[EVENT, EVENT, EVENT]);
-
-        let mut reader = InternalEventReader {
-            events: VecDeque::new(),
-            source: Some(Box::new(source)),
-            skipped_events: Vec::with_capacity(32),
-        };
-
-        assert_eq!(reader.read(&InternalEventFilter).unwrap(), EVENT);
-        assert_eq!(reader.read(&InternalEventFilter).unwrap(), EVENT);
-        assert_eq!(reader.read(&InternalEventFilter).unwrap(), EVENT);
-        assert!(
-            !reader
-                .poll(Some(Duration::from_secs(0)), &InternalEventFilter)
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn test_poll_propagates_error() {
-        let mut reader = InternalEventReader {
-            events: VecDeque::new(),
-            source: Some(Box::new(FakeSource::new(&[]))),
-            skipped_events: Vec::with_capacity(32),
-        };
-
-        assert_eq!(
-            reader
-                .poll(Some(Duration::from_secs(0)), &InternalEventFilter)
-                .err()
-                .map(|e| format!("{:?}", e.kind())),
-            Some(format!("{:?}", io::ErrorKind::Other))
-        );
-    }
-
-    #[test]
-    fn test_read_propagates_error() {
-        let mut reader = InternalEventReader {
-            events: VecDeque::new(),
-            source: Some(Box::new(FakeSource::new(&[]))),
-            skipped_events: Vec::with_capacity(32),
-        };
-
-        assert_eq!(
-            reader
-                .read(&InternalEventFilter)
-                .err()
-                .map(|e| format!("{:?}", e.kind())),
-            Some(format!("{:?}", io::ErrorKind::Other))
-        );
-    }
-
-    #[test]
-    fn test_poll_continues_after_error() {
-        const EVENT: InternalEvent = InternalEvent::Event(Event::Resize(10, 10));
-
-        let source = FakeSource::new(&[EVENT, EVENT]);
-
-        let mut reader = InternalEventReader {
-            events: VecDeque::new(),
-            source: Some(Box::new(source)),
-            skipped_events: Vec::with_capacity(32),
-        };
-
-        assert_eq!(reader.read(&InternalEventFilter).unwrap(), EVENT);
-        assert!(reader.read(&InternalEventFilter).is_err());
-        assert!(
-            reader
-                .poll(Some(Duration::from_secs(0)), &InternalEventFilter)
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn test_read_continues_after_error() {
-        const EVENT: InternalEvent = InternalEvent::Event(Event::Resize(10, 10));
-
-        let source = FakeSource::new(&[EVENT, EVENT]);
-
-        let mut reader = InternalEventReader {
-            events: VecDeque::new(),
-            source: Some(Box::new(source)),
-            skipped_events: Vec::with_capacity(32),
-        };
-
-        assert_eq!(reader.read(&InternalEventFilter).unwrap(), EVENT);
-        assert!(reader.read(&InternalEventFilter).is_err());
-        assert_eq!(reader.read(&InternalEventFilter).unwrap(), EVENT);
+        assert_eq!(reader.read(None).unwrap(), Some(EVENT));
+        assert_eq!(reader.read(None).unwrap_err().to_string(), "broken");
+        assert_eq!(reader.read(None).unwrap(), Some(EVENT));
     }
 
     #[derive(Default)]
     struct FakeSource {
-        events: VecDeque<InternalEvent>,
+        events: VecDeque<Event>,
+        /// Returned before the last event.
         error: Option<io::Error>,
-    }
-
-    impl FakeSource {
-        fn new(events: &[InternalEvent]) -> FakeSource {
-            FakeSource {
-                events: events.to_vec().into(),
-                error: Some(io::Error::other("")),
-            }
-        }
-
-        fn with_events(events: &[InternalEvent]) -> FakeSource {
-            FakeSource {
-                events: events.to_vec().into(),
-                error: None,
-            }
-        }
     }
 
     impl EventSource for FakeSource {
         fn try_read(&mut self, _timeout: Option<Duration>) -> io::Result<Option<InternalEvent>> {
-            // Return error if set in case there's just one remaining event
-            if self.events.len() == 1 {
+            if self.events.len() <= 1 {
                 if let Some(error) = self.error.take() {
                     return Err(error);
                 }
             }
-
-            // Return all events from the queue
-            if let Some(event) = self.events.pop_front() {
-                return Ok(Some(event));
-            }
-
-            // Return error if there're no more events
-            if let Some(error) = self.error.take() {
-                return Err(error);
-            }
-
-            // Timeout
-            Ok(None)
+            Ok(self.events.pop_front().map(InternalEvent::Event))
         }
 
         #[cfg(feature = "event-stream")]
-        fn waker(&self) -> super::super::sys::Waker {
-            unimplemented!();
+        fn waker(&self) -> Waker {
+            #[cfg(unix)]
+            return source().unwrap().0.waker();
+            #[cfg(windows)]
+            unimplemented!()
         }
+    }
+
+    #[cfg(unix)]
+    fn source() -> io::Result<(Source, UnixStream)> {
+        let (input, terminal) = UnixStream::pair()?;
+        let source = Source::from_file_descriptor(FileDesc::Owned(input.into()))?;
+        Ok((source, terminal))
     }
 
     /// The way an app drains its input: poll, read one event, and poll again until nothing is left.
     #[cfg(unix)]
     #[test]
     fn zero_timeout_polls_drain_waiting_input() -> io::Result<()> {
-        let (input, mut terminal) = UnixStream::pair()?;
-        let source = UnixInternalEventSource::from_file_descriptor(FileDesc::Owned(input.into()))?;
-        let mut reader = InternalEventReader {
-            events: VecDeque::new(),
-            source: Some(Box::new(source)),
-            skipped_events: Vec::new(),
-        };
-        let a = InternalEvent::Event(Event::Key(KeyCode::Char('a').into()));
-        let b = InternalEvent::Event(Event::Key(KeyCode::Char('b').into()));
+        let (source, mut terminal) = source()?;
+        let reader = EventReader::new(Some(Box::new(source)));
 
         terminal.write_all(b"ab")?;
-
         // Polling twice doesn't use up the event.
-        assert!(reader.poll(Some(Duration::ZERO), &EventFilter)?);
-        assert!(reader.poll(Some(Duration::ZERO), &EventFilter)?);
-        assert_eq!(reader.read(&EventFilter)?, a);
-
+        assert!(reader.poll(Some(Duration::ZERO))?);
+        assert!(reader.poll(Some(Duration::ZERO))?);
+        assert_eq!(reader.read(None)?, Some(KeyEvent::from('a').into()));
         // `b` was read from the terminal together with `a`.
-        assert!(reader.poll(Some(Duration::ZERO), &EventFilter)?);
-        assert_eq!(reader.read(&EventFilter)?, b);
+        assert!(reader.poll(Some(Duration::ZERO))?);
+        assert_eq!(reader.read(None)?, Some(KeyEvent::from('b').into()));
+        assert!(!reader.poll(Some(Duration::ZERO))?);
+        Ok(())
+    }
 
-        assert!(!reader.poll(Some(Duration::ZERO), &EventFilter)?);
+    /// One thread reads the terminal for both, so a poll must keep to its own timeout and a second
+    /// reader must take over when the first one is done.
+    #[cfg(unix)]
+    #[test]
+    fn several_threads_can_wait() -> io::Result<()> {
+        let (source, mut terminal) = source()?;
+        let reader = Arc::new(EventReader::new(Some(Box::new(source))));
+
+        let blocked: Vec<_> = (0..2)
+            .map(|_| {
+                let reader = reader.clone();
+                thread::spawn(move || reader.read(None))
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(50));
+        assert!(!reader.poll(Some(Duration::from_millis(10)))?);
+        terminal.write_all(b"a")?;
+        thread::sleep(Duration::from_millis(50));
+        terminal.write_all(b"\r")?;
+
+        let mut events: Vec<_> = blocked
+            .into_iter()
+            .map(|thread| thread.join().unwrap().unwrap())
+            .collect();
+        events.sort();
+        let mut expected = [
+            Some(Event::from(KeyEvent::from('a'))),
+            Some(KeyEvent::from(KeyCode::Enter).into()),
+        ];
+        expected.sort();
+        assert_eq!(events, expected);
+        Ok(())
+    }
+
+    /// One thread waits for the terminal and the other for the first one. Both must stop.
+    #[cfg(all(unix, feature = "event-stream"))]
+    #[test]
+    fn cancelled_poll_returns() -> io::Result<()> {
+        let (source, _terminal) = source()?;
+        let reader = Arc::new(EventReader::new(Some(Box::new(source))));
+        let cancelled = [(); 2].map(|_| Arc::new(AtomicBool::new(false)));
+
+        let blocked = cancelled.clone().map(|cancelled| {
+            let reader = reader.clone();
+            thread::spawn(move || reader.poll_unless_cancelled(&cancelled))
+        });
+        thread::sleep(Duration::from_millis(50));
+        for cancelled in &cancelled {
+            reader.cancel(cancelled);
+        }
+
+        for thread in blocked {
+            thread.join().unwrap()?;
+        }
         Ok(())
     }
 }

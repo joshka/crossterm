@@ -157,7 +157,6 @@ macro_rules! impl_is_variant {
     };
 }
 
-pub(crate) mod filter;
 pub(crate) mod internal;
 pub(crate) mod read;
 pub(crate) mod source;
@@ -188,7 +187,7 @@ pub use modifiers::KeyModifiers;
 pub use mouse::{MouseButton, MouseEvent, MouseEventKind};
 pub use sequence::{EscapeSequence, SequenceKind};
 
-use crate::event::{filter::EventFilter, internal::InternalEvent};
+use crate::event::read::event_reader;
 use std::time::Duration;
 
 use std::hash::Hash;
@@ -269,7 +268,7 @@ use std::hash::Hash;
 /// }
 /// ```
 pub fn poll(timeout: Duration) -> std::io::Result<bool> {
-    internal::poll(Some(timeout), &EventFilter)
+    event_reader().poll(Some(timeout))
 }
 
 /// Reads a single [`Event`].
@@ -318,10 +317,10 @@ pub fn poll(timeout: Duration) -> std::io::Result<bool> {
 /// }
 /// ```
 pub fn read() -> std::io::Result<Event> {
-    match internal::read(&EventFilter)? {
-        InternalEvent::Event(event) => Ok(event),
-        #[cfg(unix)]
-        _ => unreachable!(),
+    loop {
+        if let Some(event) = event_reader().read(None)? {
+            return Ok(event);
+        }
     }
 }
 
@@ -347,12 +346,7 @@ pub fn read() -> std::io::Result<Event> {
 /// }
 /// ```
 pub fn try_read() -> Option<Event> {
-    match internal::try_read(&EventFilter) {
-        Some(InternalEvent::Event(event)) => Some(event),
-        None => None,
-        #[cfg(unix)]
-        _ => unreachable!(),
-    }
+    event_reader().try_read()
 }
 
 /// Represents an event.
