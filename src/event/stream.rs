@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, Waker as TaskWaker},
     thread,
     time::Duration,
 };
@@ -44,9 +44,9 @@ pub struct EventStream {
     filter: EventFilter,
     poll_internal_waker: Waker,
     stream_state: Arc<Mutex<StreamState>>,
-    stream_wake_task_executed: Arc<AtomicBool>,
+    pending_wake: Arc<PendingWake>,
     stream_wake_task_should_shutdown: Arc<AtomicBool>,
-    task_sender: SyncSender<Task>,
+    task_sender: SyncSender<EventFilter>,
 }
 
 #[derive(Debug)]
@@ -80,21 +80,24 @@ impl StreamState {
 
 impl Default for EventStream {
     fn default() -> Self {
-        let (task_sender, receiver) = mpsc::sync_channel::<Task>(1);
+        let (task_sender, receiver) = mpsc::sync_channel(1);
+        let pending_wake = Arc::new(PendingWake::default());
+        let stream_state = Arc::new(Mutex::new(StreamState::Active));
+        let stream_wake_task_should_shutdown = Arc::new(AtomicBool::new(false));
+        let worker_wake = pending_wake.clone();
+        let worker_state = stream_state.clone();
+        let worker_should_shutdown = stream_wake_task_should_shutdown.clone();
 
         thread::spawn(move || {
-            while let Ok(task) = receiver.recv() {
+            while let Ok(filter) = receiver.recv() {
                 loop {
-                    match internal::poll_unless_cancelled(
-                        &task.stream_wake_task_should_shutdown,
-                        &task.filter,
-                    ) {
+                    match internal::poll_unless_cancelled(&worker_should_shutdown, &filter) {
                         Ok(true) => break,
                         Ok(false) => {}
                         Err(error) => {
-                            let mut state = task.stream_state.lock();
+                            let mut state = worker_state.lock();
                             if matches!(*state, StreamState::Active)
-                                && !task.stream_wake_task_should_shutdown.load(Ordering::SeqCst)
+                                && !worker_should_shutdown.load(Ordering::SeqCst)
                             {
                                 *state = StreamState::Error(error);
                             }
@@ -102,22 +105,20 @@ impl Default for EventStream {
                         }
                     }
 
-                    if task.stream_wake_task_should_shutdown.load(Ordering::SeqCst) {
+                    if worker_should_shutdown.load(Ordering::SeqCst) {
                         break;
                     }
                 }
-                task.stream_wake_task_executed
-                    .store(false, Ordering::SeqCst);
-                task.stream_waker.wake();
+                worker_wake.wake();
             }
         });
 
         EventStream {
             filter: EventFilter::default(),
             poll_internal_waker: internal::lock_event_reader().waker(),
-            stream_state: Arc::new(Mutex::new(StreamState::Active)),
-            stream_wake_task_executed: Arc::new(AtomicBool::new(false)),
-            stream_wake_task_should_shutdown: Arc::new(AtomicBool::new(false)),
+            stream_state,
+            pending_wake,
+            stream_wake_task_should_shutdown,
             task_sender,
         }
     }
@@ -199,12 +200,25 @@ impl EventStream {
     }
 }
 
-struct Task {
-    filter: EventFilter,
-    stream_waker: std::task::Waker,
-    stream_state: Arc<Mutex<StreamState>>,
-    stream_wake_task_executed: Arc<AtomicBool>,
-    stream_wake_task_should_shutdown: Arc<AtomicBool>,
+/// The task to wake when the thread that waits for input finishes. A later poll replaces it, because
+/// only the last task to poll a stream expects a wake.
+#[derive(Debug, Default)]
+struct PendingWake(Mutex<Option<TaskWaker>>);
+
+impl PendingWake {
+    /// Returns whether no task was waiting yet, so the thread must be started.
+    fn register(&self, waker: &TaskWaker) -> bool {
+        let waker = waker.clone();
+        let previous = self.0.lock().replace(waker);
+        previous.is_none()
+    }
+
+    fn wake(&self) {
+        let waker = self.0.lock().take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
 }
 
 // Note to future me
@@ -245,27 +259,8 @@ impl Stream for EventStream {
                 if let Some(result) = state.take_result() {
                     return result;
                 }
-                if !self
-                    .stream_wake_task_executed
-                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                    // https://github.com/rust-lang/rust/issues/80486#issuecomment-752244166
-                    .unwrap_or_else(|x| x)
-                {
-                    let stream_waker = cx.waker().clone();
-                    let stream_state = self.stream_state.clone();
-                    let stream_wake_task_executed = self.stream_wake_task_executed.clone();
-                    let stream_wake_task_should_shutdown =
-                        self.stream_wake_task_should_shutdown.clone();
-
-                    stream_wake_task_should_shutdown.store(false, Ordering::SeqCst);
-
-                    let _ = self.task_sender.send(Task {
-                        filter: self.filter,
-                        stream_waker,
-                        stream_state,
-                        stream_wake_task_executed,
-                        stream_wake_task_should_shutdown,
-                    });
+                if self.pending_wake.register(cx.waker()) {
+                    let _ = self.task_sender.send(self.filter);
                 }
                 Poll::Pending
             }
@@ -284,7 +279,33 @@ impl Drop for EventStream {
 
 #[cfg(test)]
 mod tests {
+    use std::task::Wake;
+
     use super::*;
+
+    struct Notify(mpsc::Sender<&'static str>, &'static str);
+
+    impl Wake for Notify {
+        fn wake(self: Arc<Self>) {
+            self.0.send(self.1).unwrap();
+        }
+    }
+
+    #[test]
+    fn pending_wake_uses_latest_waker() {
+        let (tx, rx) = mpsc::channel();
+        let first = TaskWaker::from(Arc::new(Notify(tx.clone(), "first")));
+        let latest = TaskWaker::from(Arc::new(Notify(tx, "latest")));
+
+        let pending_wake = PendingWake::default();
+        assert!(pending_wake.register(&first));
+        assert!(!pending_wake.register(&latest));
+        pending_wake.wake();
+
+        assert_eq!(rx.try_recv(), Ok("latest"));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert!(pending_wake.register(&first));
+    }
 
     #[test]
     fn a_worker_error_only_ends_the_stream_at_eof() {
