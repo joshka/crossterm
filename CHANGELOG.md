@@ -37,6 +37,11 @@
   Ctrl+`7`, and `0x1F` for Ctrl+`/`, so those keys are now reported as the punctuation too, unless
   the terminal uses the kitty keyboard protocol. Update shortcuts that match the digits, or match
   both if you also support older crossterm versions.
+- While `EnableBracketedPaste` is active on Windows, keys arrive as escape sequences, as on Unix
+  (#1030). Key releases aren't reported by current terminals, Shift+Enter arrives as Enter, and
+  Ctrl+Shift+letter arrives as Ctrl+letter. If your app needs those keys on Windows more than pastes,
+  don't enable bracketed paste there. Always run `DisableBracketedPaste` before exiting, including
+  after a panic, or arrow keys may stop working in the shell.
 - Reject `ansi_(value)` and `rgb_(r,g,b)` color strings with missing, extra or misplaced
   parentheses when deserializing with serde, such as `ansi_(5` or `5)ansi_(`. These used to be read
   as valid colors.
@@ -54,6 +59,8 @@
 - Add `KeyEvent::ctrl`, `KeyEvent::alt` and `KeyEvent::shift`, which take a character or a
   `KeyCode`, and implement `From<char>` for `KeyEvent` and `KeyCode`. For example,
   `key == KeyEvent::ctrl('c')`.
+- Report pastes as a single `Event::Paste` on Windows while `EnableBracketedPaste` is active, in
+  Windows Terminal, current conhost and other terminals that mark pastes (#737, #962, #1030).
 - Implement `Ord` for `Event` and the types it contains, so they can be used as `BTreeMap` and
   `BTreeSet` keys (#951).
 - Add `cursor::position_to` to send the cursor position query to a caller-chosen writer on Unix

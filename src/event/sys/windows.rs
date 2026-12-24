@@ -2,6 +2,8 @@
 
 use std::convert::TryFrom;
 use std::io;
+#[cfg(feature = "bracketed-paste")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crossterm_winapi::{ConsoleMode, Handle};
@@ -66,6 +68,70 @@ pub(crate) fn disable_mouse_capture() -> io::Result<()> {
     Ok(())
 }
 
+/// Makes the console send keys, mouse events and pastes as escape sequences.
+pub(crate) const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+
+/// Whether crossterm turned on VT input for bracketed paste, and so must turn it off again.
+#[cfg(feature = "bracketed-paste")]
+static PASTE_ENABLED_VT_INPUT: AtomicBool = AtomicBool::new(false);
+
+/// Turns on VT input, which the console needs before it can mark the start and end of a paste.
+///
+/// Without a console (Git Bash and mintty) or on one without VT input, the mode is left alone and
+/// the caller still asks the terminal for bracketed paste.
+#[cfg(feature = "bracketed-paste")]
+pub(crate) fn enable_bracketed_paste() -> io::Result<()> {
+    let console = match Handle::current_in_handle() {
+        Ok(handle) => ConsoleMode::from(handle),
+        Err(error) if is_no_console(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let current = match console.mode() {
+        Ok(mode) => mode,
+        Err(error) if is_no_console(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if current & ENABLE_VIRTUAL_TERMINAL_INPUT != 0 {
+        // Already on, either from an earlier call or because the parent process uses it.
+        return Ok(());
+    }
+    match console.set_mode(current | ENABLE_VIRTUAL_TERMINAL_INPUT) {
+        Ok(()) => PASTE_ENABLED_VT_INPUT.store(true, Ordering::Release),
+        // The console applies the flags it knows even when it rejects one, so put them back.
+        Err(error) if is_unknown_flag(&error) => console.set_mode(current)?,
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+/// Turns VT input off again if [`enable_bracketed_paste`] turned it on.
+#[cfg(feature = "bracketed-paste")]
+pub(crate) fn disable_bracketed_paste() -> io::Result<()> {
+    if !PASTE_ENABLED_VT_INPUT.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let console = ConsoleMode::from(Handle::current_in_handle()?);
+    console.set_mode(console.mode()? & !ENABLE_VIRTUAL_TERMINAL_INPUT)?;
+    PASTE_ENABLED_VT_INPUT.store(false, Ordering::Release);
+    Ok(())
+}
+
+#[cfg(feature = "bracketed-paste")]
+fn is_no_console(error: &io::Error) -> bool {
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_INVALID_HANDLE: i32 = 6;
+    matches!(
+        error.raw_os_error(),
+        Some(ERROR_FILE_NOT_FOUND | ERROR_INVALID_HANDLE)
+    )
+}
+
+#[cfg(feature = "bracketed-paste")]
+fn is_unknown_flag(error: &io::Error) -> bool {
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    error.raw_os_error() == Some(ERROR_INVALID_PARAMETER)
+}
+
 #[cfg(test)]
 mod tests {
     use crossterm_winapi::{ConsoleMode, Handle};
@@ -113,5 +179,44 @@ mod tests {
         assert_eq!(captured, 0x01b8);
         assert_eq!(restored, SHELL_MODE);
         assert_eq!(restored_again, SHELL_MODE);
+    }
+
+    #[test]
+    #[serial]
+    #[cfg(feature = "bracketed-paste")]
+    fn bracketed_paste_restores_the_console_around_raw_mode_and_mouse_capture() {
+        let console = ConsoleMode::from(Handle::current_in_handle().unwrap());
+        let before = console.mode().unwrap();
+        console.set_mode(SHELL_MODE).unwrap();
+
+        enable_raw_mode().unwrap();
+        enable_mouse_capture().unwrap();
+        enable_bracketed_paste().unwrap();
+        let enabled = console.mode().unwrap();
+        disable_raw_mode().unwrap();
+        disable_mouse_capture().unwrap();
+        disable_bracketed_paste().unwrap();
+        let restored = console.mode().unwrap();
+
+        console.set_mode(before).unwrap();
+        assert_eq!(enabled, 0x03b8);
+        assert_eq!(restored, SHELL_MODE);
+    }
+
+    #[test]
+    #[serial]
+    #[cfg(feature = "bracketed-paste")]
+    fn bracketed_paste_leaves_vt_input_on_if_it_was_on_before() {
+        let console = ConsoleMode::from(Handle::current_in_handle().unwrap());
+        let before = console.mode().unwrap();
+        let vt_shell_mode = SHELL_MODE | ENABLE_VIRTUAL_TERMINAL_INPUT;
+        console.set_mode(vt_shell_mode).unwrap();
+
+        enable_bracketed_paste().unwrap();
+        disable_bracketed_paste().unwrap();
+        let restored = console.mode().unwrap();
+
+        console.set_mode(before).unwrap();
+        assert_eq!(restored, vt_shell_mode);
     }
 }
