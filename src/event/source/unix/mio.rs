@@ -6,7 +6,13 @@ use signal_hook_mio::v1_0::Signals;
 #[cfg(feature = "event-stream")]
 use crate::event::sys::Waker;
 use crate::event::{
-    Event, internal::InternalEvent, source::EventSource, sys::unix::parse::parse_event,
+    Event,
+    internal::InternalEvent,
+    source::{
+        EventSource,
+        unix::{has_unread_input, input_closed_error},
+    },
+    sys::unix::parse::parse_event,
     timeout::PollTimeout,
 };
 use crate::terminal::sys::file_descriptor::{FileDesc, tty_fd};
@@ -31,6 +37,8 @@ pub(crate) struct UnixInternalEventSource {
     /// Whether the tty has input that can be read without blocking. Mio reports new input once
     /// (it is edge-triggered), so this must stay set until everything is read.
     tty_ready: bool,
+    /// Whether the terminal has gone away. Reads no longer block, and fail once nothing is left.
+    tty_closed: bool,
     signals: Signals,
     #[cfg(feature = "event-stream")]
     waker: Waker,
@@ -62,6 +70,7 @@ impl UnixInternalEventSource {
             tty_buffer: [0u8; TTY_BUFFER_SIZE],
             tty_fd: input_fd,
             tty_ready: false,
+            tty_closed: false,
             signals,
             #[cfg(feature = "event-stream")]
             waker,
@@ -73,14 +82,16 @@ impl UnixInternalEventSource {
     /// Reads from the tty once. The tty can block, so a second read is only safe if input is left.
     fn read_tty(&mut self) -> io::Result<()> {
         match self.tty_fd.read(&mut self.tty_buffer) {
+            // Still ready, so the caller reads again.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            // Stay ready, so that later calls fail too. Mio reports the hangup only once.
+            Ok(0) | Err(_) if self.tty_closed => return Err(input_closed_error()),
             Ok(read_count) => {
                 let more = read_count == TTY_BUFFER_SIZE;
                 self.parser.advance(&self.tty_buffer[..read_count], more);
-                self.tty_ready = rustix::io::ioctl_fionread(&self.tty_fd).is_ok_and(|n| n > 0);
+                self.tty_ready = self.tty_closed || has_unread_input(&self.tty_fd);
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.tty_ready = false,
-            // Still ready, so the caller reads again.
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => {
                 self.tty_ready = false;
                 return Err(e);
@@ -121,9 +132,12 @@ impl EventSource for UnixInternalEventSource {
             let mut resized = false;
             #[cfg(feature = "event-stream")]
             let mut woken = false;
-            for token in self.events.iter().map(|x| x.token()) {
-                match token {
-                    TTY_TOKEN => self.tty_ready = true,
+            for event in self.events.iter() {
+                match event.token() {
+                    TTY_TOKEN => {
+                        self.tty_ready = true;
+                        self.tty_closed |= event.is_read_closed() || event.is_error();
+                    }
                     SIGNAL_TOKEN => {
                         resized =
                             self.signals.pending().next() == Some(signal_hook::consts::SIGWINCH);

@@ -10,6 +10,23 @@ pub(crate) use self::tty::UnixInternalEventSource;
 #[cfg(not(feature = "use-dev-tty"))]
 pub(crate) use self::mio::UnixInternalEventSource;
 
+use std::io;
+
+use crate::terminal::sys::file_descriptor::FileDesc;
+
+/// Whether `fd` has input that can be read without blocking.
+fn has_unread_input(fd: &FileDesc<'_>) -> bool {
+    rustix::io::ioctl_fionread(fd).is_ok_and(|bytes| bytes > 0)
+}
+
+/// The error for a terminal that has gone away, for example because its window was closed.
+fn input_closed_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "the terminal was closed or its input ended",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -149,6 +166,25 @@ mod tests {
             .iter()
             .any(|r| matches!(r, Err(e) if e.kind() == io::ErrorKind::Interrupted));
         assert!(has_key && has_wake, "{results:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn closed_terminal_is_an_error_every_time() -> io::Result<()> {
+        let (input, mut terminal) = UnixStream::pair()?;
+        let mut source =
+            UnixInternalEventSource::from_file_descriptor(FileDesc::Owned(input.into()))?;
+
+        terminal.write_all(b"a")?;
+        drop(terminal);
+        let event = source.try_read(Some(Duration::ZERO))?;
+        let first = source.try_read(None).unwrap_err();
+        let second = source.try_read(None).unwrap_err();
+
+        let expected = Event::Key(KeyCode::Char('a').into());
+        assert_eq!(event, Some(InternalEvent::Event(expected)));
+        assert_eq!(first.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(second.kind(), io::ErrorKind::UnexpectedEof);
         Ok(())
     }
 }

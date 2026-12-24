@@ -143,6 +143,12 @@ fn query_keyboard_enhancement_flags_raw() -> io::Result<Option<KeyboardEnhanceme
     // ESC [ c          Query primary device attributes.
     const QUERY: &[u8] = b"\x1B[?u\x1B[c";
 
+    // Discard replies to earlier queries. This also fails if the terminal is closed, when opening
+    // /dev/tty would block forever on macOS.
+    while internal::poll(Some(Duration::ZERO), &KeyboardEnhancementFlagsFilter)? {
+        internal::read(&KeyboardEnhancementFlagsFilter)?;
+    }
+
     let result = File::options()
         .write(true)
         .open("/dev/tty")
@@ -176,7 +182,7 @@ fn query_keyboard_enhancement_flags_raw() -> io::Result<Option<KeyboardEnhanceme
                     "The keyboard enhancement status could not be read within a normal duration",
                 ));
             }
-            Err(_) => {}
+            Err(e) => return Err(e),
         }
     }
 }
