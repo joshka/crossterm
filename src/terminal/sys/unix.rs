@@ -1,8 +1,14 @@
 //! UNIX related logic for terminal manipulation.
 
 #[cfg(feature = "events")]
-use crate::event::KeyboardEnhancementFlags;
+use std::time::Duration;
+
 use crate::terminal::{WindowSize, sys::file_descriptor::tty_fd};
+#[cfg(feature = "events")]
+use crate::{
+    event::{EscapeSequence, KeyboardEnhancementFlags},
+    query::{self, Query},
+};
 use parking_lot::Mutex;
 use rustix::{
     fd::AsFd,
@@ -109,9 +115,7 @@ fn set_terminal_attr(fd: impl AsFd, termios: &Termios) -> io::Result<()> {
 
 /// Queries the terminal's support for progressive keyboard enhancement.
 ///
-/// On unix systems, this function will block and possibly time out while
-/// [`crossterm::event::read`](crate::event::read) or [`crossterm::event::poll`](crate::event::poll)
-/// are being called.
+/// Fails after two seconds without a reply. Other threads can wait for events at the same time.
 #[cfg(feature = "events")]
 pub fn supports_keyboard_enhancement() -> io::Result<bool> {
     query_keyboard_enhancement_flags().map(|flags| flags.is_some())
@@ -119,80 +123,38 @@ pub fn supports_keyboard_enhancement() -> io::Result<bool> {
 
 /// Queries the terminal's currently active keyboard enhancement flags.
 ///
-/// On unix systems, this function will block and possibly time out while
-/// [`crossterm::event::read`](crate::event::read) or [`crossterm::event::poll`](crate::event::poll)
-/// are being called.
+/// Fails after two seconds without a reply. Other threads can wait for events at the same time.
 #[cfg(feature = "events")]
 pub fn query_keyboard_enhancement_flags() -> io::Result<Option<KeyboardEnhancementFlags>> {
-    if is_raw_mode_enabled() {
-        query_keyboard_enhancement_flags_raw()
-    } else {
-        query_keyboard_enhancement_flags_nonraw()
-    }
-}
-
-#[cfg(feature = "events")]
-fn query_keyboard_enhancement_flags_nonraw() -> io::Result<Option<KeyboardEnhancementFlags>> {
-    enable_raw_mode()?;
-    let flags = query_keyboard_enhancement_flags_raw();
-    disable_raw_mode()?;
-    flags
-}
-
-#[cfg(feature = "events")]
-fn query_keyboard_enhancement_flags_raw() -> io::Result<Option<KeyboardEnhancementFlags>> {
-    use crate::event::{
-        filter::KeyboardEnhancementFlagsFilter,
-        internal::{self, InternalEvent},
-    };
-    use crate::terminal::sys::file_descriptor::write_query;
-    use std::time::Duration;
-
-    // This is the recommended method for testing support for the keyboard enhancement protocol.
-    // We send a query for the flags supported by the terminal and then the primary device
-    // attributes query. If we receive the primary device attributes response but not the
-    // keyboard enhancement flags, none of the flags are supported.
-    //
-    // See <https://sw.kovidgoyal.net/kitty/keyboard-protocol/#detection-of-support-for-this-protocol>
-
-    // ESC [ ? u        Query progressive keyboard enhancement flags (kitty protocol).
-    // ESC [ c          Query primary device attributes.
-    const QUERY: &[u8] = b"\x1B[?u\x1B[c";
-
-    // Discard replies to earlier queries. This also fails if the terminal is closed, when opening
-    // /dev/tty would block forever on macOS.
-    while internal::poll(Some(Duration::ZERO), &KeyboardEnhancementFlagsFilter)? {
-        internal::read(&KeyboardEnhancementFlagsFilter)?;
-    }
-
-    write_query(QUERY)?;
-
-    let timeout = Duration::from_millis(2000);
-    if !internal::poll(Some(timeout), &KeyboardEnhancementFlagsFilter)? {
-        return Err(io::Error::other(
+    let timeout = Duration::from_secs(2);
+    query::ask(KeyboardFlags, timeout).map_err(|error| match error.kind() {
+        io::ErrorKind::TimedOut => io::Error::other(
             "The keyboard enhancement status could not be read within a normal duration",
-        ));
-    }
-    match internal::read(&KeyboardEnhancementFlagsFilter) {
-        Ok(InternalEvent::KeyboardEnhancementFlags(current_flags)) => {
-            // Flush DA1 if the terminal sent it. Do not block forever when it did not.
-            flush_primary_device_attributes(timeout);
-            Ok(Some(current_flags))
-        }
-        _ => Ok(None),
-    }
+        ),
+        _ => error,
+    })
 }
 
-/// Drain a Primary Device Attributes reply if it is already queued or arrives soon.
+/// Asks for the flags of the kitty keyboard protocol. The reply is `ESC [ ? flags u`.
 ///
-/// `internal::read` waits indefinitely, so a terminal that answers `CSI ? u` but never
-/// answers `CSI c` would hang here. Bound the wait to the same timeout as the flags probe.
+/// See <https://sw.kovidgoyal.net/kitty/keyboard-protocol/#detection-of-support-for-this-protocol>
 #[cfg(feature = "events")]
-fn flush_primary_device_attributes(timeout: std::time::Duration) {
-    use crate::event::{filter::PrimaryDeviceAttributesFilter, internal};
+struct KeyboardFlags;
 
-    if let Ok(true) = internal::poll(Some(timeout), &PrimaryDeviceAttributesFilter) {
-        let _ = internal::read(&PrimaryDeviceAttributesFilter);
+#[cfg(feature = "events")]
+impl Query for KeyboardFlags {
+    type Reply = KeyboardEnhancementFlags;
+
+    fn request(&self) -> Vec<u8> {
+        b"\x1B[?u".to_vec()
+    }
+
+    fn parse(&self, reply: &EscapeSequence) -> Option<KeyboardEnhancementFlags> {
+        let text = std::str::from_utf8(reply.as_bytes()).ok()?;
+        let flags = text.strip_prefix("\x1B[?")?.strip_suffix('u')?;
+        let flags: u32 = flags.split(';').next()?.parse().ok()?;
+        // Drops flags crossterm doesn't support yet, such as 16 (report associated text).
+        Some(KeyboardEnhancementFlags::from_bits_truncate(flags as u8))
     }
 }
 
@@ -206,6 +168,8 @@ pub(crate) mod tests {
         process::{Command, Stdio},
     };
 
+    #[cfg(feature = "events")]
+    use super::*;
     use rustix::{
         process::setsid,
         pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
@@ -479,6 +443,56 @@ pub(crate) mod tests {
         assert!(child_ran, "missing completion marker:\n{diagnostics}");
     }
 
+    /// The keyboard enhancement query must surface a persistent input-reader
+    /// error instead of retrying forever (issue #1175).
+    #[test]
+    #[cfg(feature = "events")]
+    fn keyboard_enhancement_query_returns_error_without_a_terminal() {
+        let test_name =
+            "terminal::sys::unix::tests::check_keyboard_enhancement_query_without_terminal";
+        let mut child = child_test(test_name);
+        child
+            .arg("--show-output")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // Detach /dev/tty so the input reader has no terminal to poll.
+        detach_controlling_terminal(&mut child);
+
+        let output = child.output().unwrap();
+
+        let diagnostics = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(0), "{diagnostics}");
+        let child_ran = diagnostics.contains("keyboard enhancement query checked");
+        assert!(child_ran, "missing completion marker:\n{diagnostics}");
+    }
+
+    /// Check that the keyboard enhancement query returns an error instead of
+    /// looping forever when the input reader cannot be initialized. Runs only
+    /// in the child with no usable terminal.
+    #[test]
+    #[ignore = "launched by keyboard_enhancement_query_returns_error_without_a_terminal with isolated descriptors"]
+    #[cfg(feature = "events")]
+    fn check_keyboard_enhancement_query_without_terminal() {
+        assert_no_controlling_terminal();
+
+        // Run the query on a thread so a regression (retrying forever) fails
+        // by timeout instead of hanging the child.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(super::query_keyboard_enhancement_flags());
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("query did not return within 5s, it is retrying forever");
+        assert!(
+            result.is_err(),
+            "query must fail without a terminal, got {result:?}"
+        );
+
+        println!("keyboard enhancement query checked");
+    }
+
     /// Check that both public APIs fail and size returns the final descriptor error. Runs only in
     /// the child with no usable terminal.
     #[test]
@@ -546,6 +560,30 @@ pub(crate) mod tests {
         assert!(supported.unwrap());
 
         println!("keyboard enhancement query checked");
+    }
+
+    #[cfg(feature = "events")]
+    #[rstest::rstest]
+    #[case("0", Some(KeyboardEnhancementFlags::empty()))]
+    #[case("15", Some(KeyboardEnhancementFlags::all()))]
+    #[case::ignores_unsupported_16(
+        "24",
+        Some(KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES)
+    )]
+    #[case::ignores_extra_parameters(
+        "8;1",
+        Some(KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES)
+    )]
+    #[case::missing("", None)]
+    #[case::not_a_number("x", None)]
+    fn keyboard_flags_reply(
+        #[case] flags: &str,
+        #[case] expected: Option<KeyboardEnhancementFlags>,
+    ) {
+        let bytes = format!("\x1B[?{flags}u").into_bytes();
+        let reply = EscapeSequence::new(crate::event::SequenceKind::Csi, bytes, false);
+
+        assert_eq!(KeyboardFlags.parse(&reply), expected);
     }
 
     // Launch only the named assertion test in this same binary. It is ignored during normal runs

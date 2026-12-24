@@ -1,5 +1,9 @@
+use crate::event::Event;
+
+#[cfg(any(doc, test))]
+use super::KeyEventKind;
 #[cfg(doc)]
-use super::{KeyEventKind, KeyboardEnhancementFlags, poll_with, read_with, try_read_with};
+use super::{KeyboardEnhancementFlags, poll_with, read_with, try_read_with};
 
 /// Asks for key releases, which crossterm leaves out by default on Windows.
 ///
@@ -104,5 +108,26 @@ impl ReadOptions {
     #[must_use]
     pub const fn with_key_releases() -> Self {
         Self { key_releases: true }
+    }
+
+    /// Returns whether to hand the event to the app.
+    pub(crate) fn includes(self, event: &Event) -> bool {
+        // A Unix terminal sends releases only to a program that asked for them.
+        !cfg!(windows) || self.key_releases || !matches!(event, Event::Key(key) if key.is_release())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{KeyCode, KeyEvent};
+
+    #[test]
+    fn only_windows_leaves_out_key_releases() {
+        let release = KeyEvent::from(KeyCode::Enter).with_kind(KeyEventKind::Release);
+        let release = Event::Key(release);
+
+        assert_eq!(ReadOptions::new().includes(&release), !cfg!(windows));
+        assert!(ReadOptions::with_key_releases().includes(&release));
     }
 }
