@@ -1,3 +1,5 @@
+#[cfg(feature = "event-stream")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
@@ -45,6 +47,22 @@ where
     reader.poll(timeout, filter)
 }
 
+/// Waits until an `InternalEvent` can be read, unless `cancelled` is set.
+///
+/// To cancel, set `cancelled` and then wake the reader. Another `poll` can use up that wake before
+/// this one holds the reader, so check `cancelled` while holding it.
+#[cfg(feature = "event-stream")]
+pub(crate) fn poll_unless_cancelled<F>(cancelled: &AtomicBool, filter: &F) -> std::io::Result<bool>
+where
+    F: Filter,
+{
+    let mut reader = lock_event_reader();
+    if cancelled.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    reader.poll(None, filter)
+}
+
 /// Reads a single `InternalEvent`.
 pub(crate) fn read<F>(filter: &F) -> std::io::Result<InternalEvent>
 where
@@ -80,4 +98,18 @@ pub(crate) enum InternalEvent {
     /// Attributes and architectural class of the terminal.
     #[cfg(unix)]
     PrimaryDeviceAttributes,
+}
+
+#[cfg(all(test, feature = "event-stream"))]
+mod tests {
+    use super::*;
+    use crate::event::filter::EventFilter;
+
+    /// Without the check this waits for input, or fails if there is no terminal.
+    #[test]
+    fn cancelled_poll_returns_without_waiting() {
+        let cancelled = AtomicBool::new(true);
+        let ready = poll_unless_cancelled(&cancelled, &EventFilter::default()).unwrap();
+        assert!(!ready);
+    }
 }
