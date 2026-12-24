@@ -80,6 +80,8 @@
 
 ## Fixed 🐛
 
+- Fix `ScrollUp` and `ScrollDown` returning an error on legacy Windows consoles without ANSI support
+  when stdout is redirected, such as when an app draws to stderr.
 - Fix `terminal::size` and `Event::Resize` on Windows reporting `65535` when the console reports
   a zero or negative dimension, such as a zero-height window (#578, #786). Negative dimensions now
   report `0`.
