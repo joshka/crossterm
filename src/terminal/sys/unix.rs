@@ -10,7 +10,7 @@ use rustix::{
     termios::{Termios, Winsize, tcgetwinsize},
 };
 
-use std::{fs::File, io};
+use std::io;
 
 // Some(Termios) -> we're in the raw mode and this is the previous mode
 // None -> we're not in the raw mode
@@ -25,8 +25,8 @@ pub(crate) fn size() -> io::Result<(u16, u16)> {
 }
 
 pub(crate) fn window_size() -> io::Result<WindowSize> {
-    if let Ok(file) = File::open("/dev/tty") {
-        if let Ok(size) = tcgetwinsize(file.as_fd()) {
+    if let Ok(tty) = tty_fd() {
+        if let Ok(size) = tcgetwinsize(&tty) {
             return Ok(size.into());
         }
     }
@@ -129,7 +129,7 @@ fn query_keyboard_enhancement_flags_raw() -> io::Result<Option<KeyboardEnhanceme
         filter::KeyboardEnhancementFlagsFilter,
         internal::{self, InternalEvent},
     };
-    use std::io::Write;
+    use crate::terminal::sys::file_descriptor::write_query;
     use std::time::Duration;
 
     // This is the recommended method for testing support for the keyboard enhancement protocol.
@@ -149,18 +149,7 @@ fn query_keyboard_enhancement_flags_raw() -> io::Result<Option<KeyboardEnhanceme
         internal::read(&KeyboardEnhancementFlagsFilter)?;
     }
 
-    let result = File::options()
-        .write(true)
-        .open("/dev/tty")
-        .and_then(|mut file| {
-            file.write_all(QUERY)?;
-            file.flush()
-        });
-    if result.is_err() {
-        let mut stdout = io::stdout();
-        stdout.write_all(QUERY)?;
-        stdout.flush()?;
-    }
+    write_query(QUERY)?;
 
     let timeout = Duration::from_millis(2000);
     if !internal::poll(Some(timeout), &KeyboardEnhancementFlagsFilter)? {
@@ -204,7 +193,7 @@ pub(crate) mod tests {
     use rustix::{
         process::setsid,
         pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
-        termios::{Winsize, tcsetwinsize},
+        termios::{Winsize, tcgetwinsize, tcsetwinsize},
     };
 
     // Test size lookup through /dev/tty, stdout, stderr, and stdin using private PTYs, without
@@ -274,6 +263,51 @@ pub(crate) mod tests {
         assert_eq!((window.columns, window.rows), (81, 23));
         let pixel_size = (window.width, window.height);
         assert_eq!(pixel_size, (810, 460), "preserve pixel dimensions");
+
+        println!("terminal size checked");
+    }
+
+    /// Verify that stdin's terminal wins over a different controlling terminal, because input, raw
+    /// mode and queries use it too.
+    #[test]
+    fn size_prefers_the_input_terminal() {
+        let (input_pty, input) = terminal_with_size();
+        let (controlling_pty, controlling) = terminal_with_size();
+        let mut size = tcgetwinsize(&controlling).unwrap();
+        size.ws_col = 50;
+        tcsetwinsize(&controlling, size).unwrap();
+        let mut child = child_test("terminal::sys::unix::tests::check_input_terminal_size");
+        let name = ptsname(&controlling_pty, Vec::new()).unwrap();
+        let terminal_path = OsStr::from_bytes(name.to_bytes());
+        child
+            .arg("--show-output")
+            .env("CROSSTERM_TEST_TERMINAL_PATH", terminal_path)
+            .stdin(Stdio::from(input))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        detach_controlling_terminal(&mut child);
+
+        let output = child.output().unwrap();
+        drop((input_pty, controlling_pty));
+
+        let diagnostics = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(0), "{diagnostics}");
+        let child_ran = diagnostics.contains("terminal size checked");
+        assert!(child_ran, "missing completion marker:\n{diagnostics}");
+    }
+
+    /// Runs only in the isolated child.
+    #[test]
+    #[ignore = "launched by size_prefers_the_input_terminal with two private terminals"]
+    fn check_input_terminal_size() {
+        assert_no_controlling_terminal();
+        let path = std::env::var_os("CROSSTERM_TEST_TERMINAL_PATH").unwrap();
+        let terminal = File::options().read(true).write(true).open(path).unwrap();
+        rustix::process::ioctl_tiocsctty(&terminal).unwrap();
+
+        let controlling = tcgetwinsize(File::open("/dev/tty").unwrap()).unwrap();
+        assert_eq!(controlling.ws_col, 50);
+        assert_eq!(crate::terminal::size().unwrap(), (81, 23));
 
         println!("terminal size checked");
     }
@@ -410,7 +444,7 @@ pub(crate) mod tests {
     }
 
     /// Verify that the keyboard enhancement query returns when the terminal answers `CSI ? u` but
-    /// never answers `CSI c`. The child has no /dev/tty, so it writes the query to stdout.
+    /// never answers `CSI c`. The child has no /dev/tty, so it uses the terminal on stdin.
     #[test]
     #[cfg(feature = "events")]
     fn keyboard_enhancement_query_returns_without_da1() {
@@ -425,24 +459,21 @@ pub(crate) mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         detach_controlling_terminal(&mut child);
-        let mut child = child.spawn().unwrap();
+        let child = child.spawn().unwrap();
 
-        let mut stdout = child.stdout.take().unwrap();
-        let mut output = Vec::new();
-        while !output.ends_with(b"\x1B[?u\x1B[c") {
+        let mut master = File::from(pty);
+        let mut received = Vec::new();
+        while !received.ends_with(b"\x1B[?u\x1B[c") {
             let mut byte = [0];
-            stdout.read_exact(&mut byte).unwrap();
-            output.push(byte[0]);
+            master.read_exact(&mut byte).unwrap();
+            received.push(byte[0]);
         }
-        File::from(pty.try_clone().unwrap())
-            .write_all(b"\x1B[?0u")
-            .unwrap();
-        stdout.read_to_end(&mut output).unwrap();
-        let status = child.wait().unwrap();
-        drop(pty);
+        master.write_all(b"\x1B[?0u").unwrap();
+        let output = child.wait_with_output().unwrap();
+        drop(master);
 
-        let diagnostics = String::from_utf8_lossy(&output);
-        assert_eq!(status.code(), Some(0), "{diagnostics}");
+        let diagnostics = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(0), "{diagnostics}");
         let child_ran = diagnostics.contains("keyboard enhancement query checked");
         assert!(child_ran, "missing completion marker:\n{diagnostics}");
     }

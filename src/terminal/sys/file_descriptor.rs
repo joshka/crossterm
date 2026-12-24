@@ -45,7 +45,10 @@ impl AsFd for FileDesc<'_> {
     }
 }
 
-/// Creates a file descriptor pointing to the standard input or `/dev/tty`.
+/// Opens the terminal crossterm uses: standard input if it's a terminal, otherwise `/dev/tty`.
+///
+/// Input, raw mode, queries and the window size all use this terminal, so that a query is answered
+/// on the terminal it was sent to. The app's own output is the only thing that goes to stdout.
 pub fn tty_fd() -> io::Result<FileDesc<'static>> {
     use std::fs::File;
 
@@ -57,4 +60,40 @@ pub fn tty_fd() -> io::Result<FileDesc<'static>> {
         FileDesc::Owned(dev_tty.into())
     };
     Ok(fd)
+}
+
+/// Writes a query to the terminal that input is read from, where its reply will arrive.
+///
+/// It is never written to a pipe or a file: that would corrupt the app's output, and nothing would
+/// answer.
+#[cfg(feature = "events")]
+pub(crate) fn write_query(query: &[u8]) -> io::Result<()> {
+    use std::{ffi::OsStr, fs::File, io::Write, os::unix::ffi::OsStrExt};
+
+    // The query must follow what the app has already printed. A failure here is about the app's
+    // output, not the query.
+    let _ = io::stdout().flush();
+
+    let tty = tty_fd()?;
+    match write_all(&tty, query) {
+        // Standard input can be opened only for reading, as in `app < /dev/tty`.
+        Err(rustix::io::Errno::BADF) => {
+            let name = rustix::termios::ttyname(&tty, Vec::new())?;
+            let path = OsStr::from_bytes(name.to_bytes());
+            File::options().write(true).open(path)?.write_all(query)
+        }
+        result => Ok(result?),
+    }
+}
+
+#[cfg(feature = "events")]
+fn write_all(fd: impl AsFd, mut bytes: &[u8]) -> rustix::io::Result<()> {
+    while !bytes.is_empty() {
+        match rustix::io::write(&fd, bytes) {
+            Ok(written) => bytes = &bytes[written..],
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
