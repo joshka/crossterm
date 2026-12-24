@@ -10,7 +10,7 @@ use crate::event::{
     internal::InternalEvent,
     source::{
         EventSource,
-        unix::{has_unread_input, input_closed_error, next_wait},
+        unix::{has_unread_input, input_closed_error},
     },
     sys::parser::Parser,
     timeout::PollTimeout,
@@ -114,7 +114,7 @@ impl EventSource for UnixInternalEventSource {
             let wait = if self.tty_ready {
                 Some(Duration::ZERO)
             } else {
-                next_wait(&timeout, &self.parser)
+                self.parser.next_wait(&timeout)
             };
             if let Err(e) = self.poll.poll(&mut self.events, wait) {
                 // Mio will throw an interrupted error in case of cursor position retrieval. We need

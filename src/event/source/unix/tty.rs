@@ -14,7 +14,7 @@ use crate::event::{
     internal::InternalEvent,
     source::{
         EventSource,
-        unix::{has_unread_input, input_closed_error, next_wait},
+        unix::{has_unread_input, input_closed_error},
     },
     sys::parser::Parser,
 };
@@ -147,7 +147,7 @@ impl EventSource for UnixInternalEventSource {
         }
 
         loop {
-            match poll(&mut fds, next_wait(&timeout, &self.parser)) {
+            match poll(&mut fds, self.parser.next_wait(&timeout)) {
                 Err(filedescriptor::Error::Poll(e)) | Err(filedescriptor::Error::Io(e)) => {
                     match e.kind() {
                         // retry on EINTR

@@ -60,6 +60,52 @@ pub(crate) fn handle_key_event(
     }
 }
 
+/// Tracks the exact record sequence emitted by conhost for an Alt+numpad character. With VT input
+/// enabled, conhost can emit the character once as a VT press and once more as a VK_PACKET-free
+/// character record after the packet release. Suppress only that finite, ordered duplicate; any
+/// mismatch or unrelated record clears the state immediately.
+pub(crate) fn suppress_alt_numpad_duplicate(
+    pending_character: &mut Option<u16>,
+    virtual_key_code: u16,
+    key_down: bool,
+    unicode_character: u16,
+    alt_pressed: bool,
+) -> bool {
+    const VK_PACKET: u16 = 0xE7;
+
+    if !key_down && alt_pressed && unicode_character != 0 && virtual_key_code == VK_PACKET {
+        *pending_character = Some(unicode_character);
+        return false;
+    }
+
+    if key_down
+        && unicode_character != 0
+        && virtual_key_code == 0
+        && pending_character.is_some_and(|pending| pending == unicode_character)
+    {
+        *pending_character = None;
+        return true;
+    }
+
+    // A matching duplicate must be adjacent to the packet release. Any other record, including
+    // Alt release, invalidates the candidate and must be delivered normally.
+    if pending_character.is_some() {
+        *pending_character = None;
+    }
+    false
+}
+
+/// Decodes one UTF-16 unit of text, keeping the first half of a surrogate pair in the buffer.
+pub(crate) fn decode_utf16_unit(surrogate_buffer: &mut Option<u16>, unit: u16) -> Option<char> {
+    match char::from_u32(u32::from(unit)) {
+        Some(ch) => {
+            *surrogate_buffer = None;
+            Some(ch)
+        }
+        None => handle_surrogate(surrogate_buffer, unit),
+    }
+}
+
 fn handle_surrogate(surrogate_buffer: &mut Option<u16>, new_surrogate: u16) -> Option<char> {
     const LOW_SURROGATE_FIRST: u16 = 0xDC00;
 
@@ -504,6 +550,109 @@ mod tests {
         let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
         let press = Event::Key(KeyEvent::new(KeyCode::Enter, ctrl_alt));
         assert_eq!(handle_key_event(record, &mut None), Some(press));
+    }
+
+    #[test]
+    fn alt_numpad_duplicate_requires_adjacent_matching_records() {
+        let mut pending = None;
+        assert!(!suppress_alt_numpad_duplicate(
+            &mut pending,
+            0xE7,
+            false,
+            0x00E9,
+            true
+        ));
+        assert!(suppress_alt_numpad_duplicate(
+            &mut pending,
+            0,
+            true,
+            0x00E9,
+            false
+        ));
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn alt_numpad_duplicate_clears_on_mismatch() {
+        let mut pending = None;
+        assert!(!suppress_alt_numpad_duplicate(
+            &mut pending,
+            0xE7,
+            false,
+            0x00E9,
+            true
+        ));
+        assert!(!suppress_alt_numpad_duplicate(
+            &mut pending,
+            0,
+            true,
+            b'x' as u16,
+            true
+        ));
+        assert_eq!(pending, None);
+        assert!(!suppress_alt_numpad_duplicate(
+            &mut pending,
+            0,
+            true,
+            0x00E9,
+            true
+        ));
+    }
+
+    #[test]
+    fn standalone_vt_character_is_never_suppressed() {
+        let mut pending = None;
+        assert!(!suppress_alt_numpad_duplicate(
+            &mut pending,
+            0,
+            true,
+            b'a' as u16,
+            true
+        ));
+    }
+
+    #[test]
+    fn alt_numpad_trace_matches_conhost_records() {
+        let mut pending = None;
+        // ESC down and the first VT character have no ALT state in conhost's trace.
+        assert!(!suppress_alt_numpad_duplicate(
+            &mut pending,
+            0x1B,
+            true,
+            0x1B,
+            false
+        ));
+        assert!(!suppress_alt_numpad_duplicate(
+            &mut pending,
+            0,
+            true,
+            0x00E9,
+            false
+        ));
+        // The VK_PACKET release carries ALT and arms the exact-character candidate.
+        assert!(!suppress_alt_numpad_duplicate(
+            &mut pending,
+            0xE7,
+            false,
+            0x00E9,
+            true
+        ));
+        // The duplicate character has no ALT state and is the only suppressed record.
+        assert!(suppress_alt_numpad_duplicate(
+            &mut pending,
+            0,
+            true,
+            0x00E9,
+            false
+        ));
+        // Alt release is a normal record after the candidate has been consumed.
+        assert!(!suppress_alt_numpad_duplicate(
+            &mut pending,
+            0x12,
+            false,
+            0,
+            false
+        ));
     }
 
     #[test]

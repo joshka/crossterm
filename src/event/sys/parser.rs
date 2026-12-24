@@ -1,4 +1,4 @@
-//! Incremental input parser shared by the Unix event sources.
+//! Incremental input parser shared by the event sources.
 //!
 //! The [`Framer`] finds where each escape sequence ends, [`parse_event`] turns it into an event, and
 //! a sequence that has no event becomes an [`Event::Unknown`].
@@ -21,6 +21,7 @@ use crate::event::{
         frame::{Framer, Kind, Step},
         parse::parse_event,
     },
+    timeout::PollTimeout,
 };
 
 const INITIAL_BUFFER_CAPACITY: usize = 256;
@@ -119,6 +120,47 @@ impl Parser {
             REPLY_DELAY
         };
         Some(self.held_from + delay)
+    }
+
+    /// How long to wait for input: until time is up, or until an unfinished sequence is given up on.
+    pub(crate) fn next_wait(&self, timeout: &PollTimeout) -> Option<Duration> {
+        let release = self
+            .deadline()
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        match (timeout.leftover(), release) {
+            (Some(timeout), Some(release)) => Some(timeout.min(release)),
+            (timeout, release) => timeout.or(release),
+        }
+    }
+
+    /// Reports a lone `ESC` as the Escape key, because nothing can follow it anymore.
+    ///
+    /// A longer unfinished sequence, such as a paste that is still arriving, stays.
+    #[cfg(any(windows, test))]
+    pub(crate) fn flush(&mut self) {
+        if self.framing && self.buffer == [0x1B] {
+            if self.after_escape {
+                self.push_alt_escape();
+            } else {
+                self.release();
+            }
+        }
+    }
+
+    /// Whether the start of a sequence is buffered.
+    #[cfg(any(windows, test))]
+    pub(crate) fn has_unfinished_sequence(&self) -> bool {
+        !self.buffer.is_empty()
+    }
+
+    /// Whether the start of a paste is buffered, but not its end.
+    #[cfg(any(windows, all(test, feature = "bracketed-paste")))]
+    pub(crate) fn has_unfinished_paste(&self) -> bool {
+        #[cfg(feature = "bracketed-paste")]
+        let unfinished = self.framing && self.framer.kind() == Some(Kind::BracketedPaste);
+        #[cfg(not(feature = "bracketed-paste"))]
+        let unfinished = false;
+        unfinished
     }
 
     /// Gives up on a sequence whose end hasn't arrived in time.
@@ -389,6 +431,41 @@ mod tests {
 
     use super::*;
     use crate::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    #[test]
+    fn flush_reports_a_lone_escape() {
+        let mut parser = Parser::default();
+        parser.advance(b"\x1B", true);
+        parser.flush();
+        let esc = Event::Key(KeyCode::Esc.into());
+        assert_eq!(parser.next(), Some(InternalEvent::Event(esc)));
+        assert!(!parser.has_unfinished_sequence());
+    }
+
+    #[test]
+    fn flush_reports_two_escapes_as_alt_escape() {
+        let mut parser = Parser::default();
+        parser.advance(b"\x1B\x1B", true);
+        parser.flush();
+        let alt_esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::ALT));
+        assert_eq!(parser.next(), Some(InternalEvent::Event(alt_esc)));
+        assert_eq!(parser.next(), None);
+    }
+
+    #[test]
+    #[cfg(feature = "bracketed-paste")]
+    fn flush_keeps_an_unfinished_paste() {
+        let mut parser = Parser::default();
+        parser.advance(b"\x1B[200~one", true);
+        parser.flush();
+        assert_eq!(parser.next(), None);
+        assert!(parser.has_unfinished_paste());
+
+        parser.advance(b"\rtwo\x1B[201~", true);
+        let paste = Event::Paste("one\rtwo".to_string());
+        assert_eq!(parser.next(), Some(InternalEvent::Event(paste)));
+        assert!(!parser.has_unfinished_paste());
+    }
 
     #[test]
     fn escape_before_a_click_in_one_read_is_kept() {
