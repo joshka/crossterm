@@ -118,6 +118,11 @@
 - Fix `SetUnderlineColor` returning an error, and `SetStyle` with an underline color panicking, on
   legacy Windows consoles without ANSI support. The underline color is now ignored there, like
   attributes (#831).
+- Fix `poll(Duration::ZERO)` on Windows returning `false` while console input is still
+  queued. A console record that maps to no event, such as the Shift key record before a pasted
+  capital letter, ended the poll instead of the reader moving on to the next record (#1184).
+- Read all waiting console input at once on Windows, which makes large pastes faster (#1226). Input
+  that arrived before the app stops reading events is no longer left for the next program.
 
 # Version 0.29
 
