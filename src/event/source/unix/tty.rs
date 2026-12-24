@@ -117,11 +117,12 @@ impl EventSource for UnixInternalEventSource {
             make_pollfd(&self.wake_pipe.receiver),
         ];
 
-        while timeout.leftover().is_none_or(|t| !t.is_zero()) {
-            // check if there are buffered events from the last read
-            if let Some(event) = self.parser.next() {
-                return Ok(Some(event));
-            }
+        // check if there are buffered events from the last read
+        if let Some(event) = self.parser.next() {
+            return Ok(Some(event));
+        }
+
+        loop {
             match poll(&mut fds, timeout.leftover()) {
                 Err(filedescriptor::Error::Poll(e)) | Err(filedescriptor::Error::Io(e)) => {
                     match e.kind() {
@@ -138,22 +139,20 @@ impl EventSource for UnixInternalEventSource {
                 Ok(_) => (),
             };
             if fds[0].revents & POLLIN != 0 {
-                loop {
-                    let read_count = read_complete(&self.tty, &mut self.tty_buffer)?;
-                    if read_count > 0 {
-                        self.parser.advance(
-                            &self.tty_buffer[..read_count],
-                            read_count == TTY_BUFFER_SIZE,
-                        );
-                    }
+                // Read once, then poll again. The tty can block, so a second read could hang.
+                let read_count = read_complete(&self.tty, &mut self.tty_buffer)?;
+                self.parser.advance(
+                    &self.tty_buffer[..read_count],
+                    read_count == TTY_BUFFER_SIZE,
+                );
 
-                    if let Some(event) = self.parser.next() {
-                        return Ok(Some(event));
-                    }
+                if let Some(event) = self.parser.next() {
+                    return Ok(Some(event));
+                }
 
-                    if read_count == 0 {
-                        break;
-                    }
+                // Poll again, even if time is up, until the input runs out or forms an event.
+                if read_count > 0 {
+                    continue;
                 }
             }
             if fds[1].revents & POLLIN != 0 {
@@ -177,8 +176,12 @@ impl EventSource for UnixInternalEventSource {
                     "Poll operation was woken up by `Waker::wake`",
                 ));
             }
+
+            // Checked after polling, so that a zero timeout still polls once.
+            if timeout.elapsed() {
+                return Ok(None);
+            }
         }
-        Ok(None)
     }
 
     #[cfg(feature = "event-stream")]
