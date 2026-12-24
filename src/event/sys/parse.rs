@@ -23,6 +23,11 @@ fn could_not_parse_event_error() -> io::Error {
     io::Error::other("Could not parse an event.")
 }
 
+fn is_raw_mode_enabled() -> bool {
+    // Only Windows can fail to read the mode. Assume raw mode, which is how apps read events.
+    crate::terminal::is_raw_mode_enabled().unwrap_or(true)
+}
+
 pub(crate) fn parse_event(
     buffer: &[u8],
     input_available: bool,
@@ -101,9 +106,9 @@ pub(crate) fn parse_event(
         // newlines as input is because the terminal converts \r into \n for us. When we
         // enter raw mode, we disable that, so \n no longer has any meaning - it's better to
         // use Ctrl+J. Waiting to handle it here means it gets picked up later
-        b'\n' if !crate::terminal::sys::is_raw_mode_enabled() => Ok(Some(InternalEvent::Event(
-            Event::Key(KeyCode::Enter.into()),
-        ))),
+        b'\n' if !is_raw_mode_enabled() => Ok(Some(InternalEvent::Event(Event::Key(
+            KeyCode::Enter.into(),
+        )))),
         b'\t' => Ok(Some(InternalEvent::Event(Event::Key(KeyCode::Tab.into())))),
         b'\x7F' => Ok(Some(InternalEvent::Event(Event::Key(
             KeyCode::Backspace.into(),
@@ -209,6 +214,11 @@ pub(crate) fn parse_csi(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
                         b'M' => return parse_csi_rxvt_mouse(buffer),
                         b'~' => return parse_csi_special_key_code(buffer),
                         b'u' => return parse_csi_u_encoded_key_code(buffer),
+                        // Shift+F3 is `CSI 1;2R`, the same as a cursor position report for the
+                        // first row. crossterm never asks for that report on Windows.
+                        b'R' if cfg!(windows) && buffer.starts_with(b"\x1B[1;") => {
+                            return parse_csi_modifier_key_code(buffer);
+                        }
                         b'R' => return parse_csi_cursor_position(buffer),
                         _ => return parse_csi_modifier_key_code(buffer),
                     }
@@ -540,7 +550,7 @@ pub(crate) fn parse_csi_u_encoded_key_code(buffer: &[u8]) -> io::Result<Option<I
                     // \r into \n for us. When we enter raw mode, we disable
                     // that, so \n no longer has any meaning - it's better to
                     // use Ctrl+J. Waiting to handle it here means it gets picked up later
-                    '\n' if !crate::terminal::sys::is_raw_mode_enabled() => KeyCode::Enter,
+                    '\n' if !is_raw_mode_enabled() => KeyCode::Enter,
                     '\t' => {
                         if modifiers.contains(KeyModifiers::SHIFT) {
                             KeyCode::BackTab
@@ -1041,6 +1051,16 @@ mod tests {
             Some(InternalEvent::Event(Event::Key(
                 KeyEvent::from(KeyCode::Enter).with_state(KeyEventState::KEYPAD)
             ))),
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn shift_f3_is_not_a_cursor_position_on_windows() {
+        let shift_f3 = KeyEvent::new(KeyCode::F(3), KeyModifiers::SHIFT);
+        assert_eq!(
+            parse_event(b"\x1B[1;2R", false).unwrap(),
+            Some(InternalEvent::Event(Event::Key(shift_f3))),
         );
     }
 

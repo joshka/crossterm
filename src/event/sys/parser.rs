@@ -44,24 +44,48 @@ impl Parser {
             let more = idx + 1 < buffer.len() || more;
 
             self.buffer.push(*byte);
+            self.parse_buffer(more);
+        }
+    }
 
-            match parse_event(&self.buffer, more) {
-                Ok(Some(ie)) => {
-                    self.internal_events.push_back(ie);
-                    self.buffer.clear();
-                }
-                Ok(None) => {
-                    // Event can't be parsed, because we don't have enough bytes for
-                    // the current sequence. Keep the buffer and process next bytes.
-                }
-                Err(_) => {
-                    // Event can't be parsed (not enough parameters, parameter is not a number,
-                    // ...). Clear the buffer and continue with another
-                    // sequence.
-                    self.buffer.clear();
-                }
+    fn parse_buffer(&mut self, more: bool) {
+        match parse_event(&self.buffer, more) {
+            Ok(Some(ie)) => {
+                self.internal_events.push_back(ie);
+                self.buffer.clear();
+            }
+            Ok(None) => {
+                // Event can't be parsed, because we don't have enough bytes for
+                // the current sequence. Keep the buffer and process next bytes.
+            }
+            Err(_) => {
+                // Event can't be parsed (not enough parameters, parameter is not a number,
+                // ...). Clear the buffer and continue with another
+                // sequence.
+                self.buffer.clear();
             }
         }
+    }
+
+    /// Parses what is buffered as if no more input follows, which turns a lone `ESC` into the
+    /// Escape key.
+    ///
+    /// A longer unfinished sequence, such as a paste still arriving, stays buffered.
+    #[cfg(any(windows, test))]
+    pub(crate) fn flush(&mut self) {
+        self.parse_buffer(false);
+    }
+
+    /// Whether the start of a sequence is buffered.
+    #[cfg(any(windows, test))]
+    pub(crate) fn has_unfinished_sequence(&self) -> bool {
+        !self.buffer.is_empty()
+    }
+
+    /// Whether the start of a paste is buffered, but not its end.
+    #[cfg(any(windows, all(test, feature = "bracketed-paste")))]
+    pub(crate) fn has_unfinished_paste(&self) -> bool {
+        self.buffer.starts_with(b"\x1B[200~")
     }
 }
 
@@ -139,6 +163,30 @@ mod tests {
         assert_eq!(parser.next(), None);
         parser.advance(b"[B", false);
         assert_eq!(drain(&mut parser), vec![key(KeyCode::Down)]);
+    }
+
+    #[test]
+    fn flush_turns_a_lone_esc_into_the_escape_key() {
+        let mut parser = Parser::default();
+        parser.advance(b"\x1B", true);
+        parser.flush();
+        assert_eq!(drain(&mut parser), vec![key(KeyCode::Esc)]);
+        assert!(!parser.has_unfinished_sequence());
+    }
+
+    #[test]
+    #[cfg(feature = "bracketed-paste")]
+    fn flush_keeps_an_unfinished_paste() {
+        let mut parser = Parser::default();
+        parser.advance(b"\x1B[200~one", true);
+        parser.flush();
+        assert_eq!(parser.next(), None);
+        assert!(parser.has_unfinished_paste());
+
+        parser.advance(b"\rtwo\x1B[201~", true);
+        let paste = InternalEvent::Event(Event::Paste("one\rtwo".to_string()));
+        assert_eq!(drain(&mut parser), vec![paste]);
+        assert!(!parser.has_unfinished_paste());
     }
 
     #[test]
