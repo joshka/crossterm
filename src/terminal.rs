@@ -483,6 +483,85 @@ impl Command for ScrollDown {
     }
 }
 
+/// A command that limits scrolling to the rows from `first` to `last`, which are 0-based and both
+/// included.
+///
+/// The region applies to [`ScrollUp`], [`ScrollDown`] and new lines printed on its last row. Rows
+/// outside it stay in place, such as a header or a status line. It lasts until it is changed or
+/// reset, even after your program exits, so send [`ResetScrollingRegion`] when you're done.
+///
+/// # Notes
+///
+/// * Commands must be executed/queued for execution otherwise they do nothing.
+/// * This moves the cursor to the top left of the screen.
+/// * Terminals ignore a region of fewer than two rows, and keep the previous one.
+/// * This is not supported on legacy Windows consoles, where it returns an error.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::io;
+///
+/// use crossterm::{
+///     execute,
+///     terminal::{ResetScrollingRegion, ScrollUp, SetScrollingRegion},
+/// };
+///
+/// // Scroll rows 2 to 5 up by one, and leave the rest of the screen alone.
+/// execute!(
+///     io::stdout(),
+///     SetScrollingRegion { first: 2, last: 5 },
+///     ScrollUp(1),
+///     ResetScrollingRegion
+/// )?;
+/// # Ok::<(), io::Error>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetScrollingRegion {
+    pub first: u16,
+    pub last: u16,
+}
+
+impl Command for SetScrollingRegion {
+    fn write_ansi(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        let first = self.first.saturating_add(1);
+        let last = self.last.saturating_add(1);
+        write!(f, csi!("{};{}r"), first, last)
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Scrolling regions are not supported on the legacy Windows API.",
+        ))
+    }
+}
+
+/// A command that makes the whole screen scroll again, after [`SetScrollingRegion`].
+///
+/// # Notes
+///
+/// * Commands must be executed/queued for execution otherwise they do nothing.
+/// * This moves the cursor to the top left of the screen.
+/// * This is not supported on legacy Windows consoles, where it returns an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResetScrollingRegion;
+
+impl Command for ResetScrollingRegion {
+    fn write_ansi(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        f.write_str(csi!("r"))
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Scrolling regions are not supported on the legacy Windows API.",
+        ))
+    }
+}
+
 /// A command that clears the terminal screen buffer.
 ///
 /// See the [`ClearType`] enum.
@@ -678,6 +757,18 @@ mod tests {
     use crate::execute;
 
     use super::*;
+
+    #[test]
+    fn scrolling_region_is_one_based_in_ansi() {
+        let mut output = String::new();
+
+        SetScrollingRegion { first: 2, last: 5 }
+            .write_ansi(&mut output)
+            .unwrap();
+        ResetScrollingRegion.write_ansi(&mut output).unwrap();
+
+        assert_eq!(output, "\x1B[3;6r\x1B[r");
+    }
 
     #[test]
     fn clear_from_line_start_writes_erase_to_line_start() {
