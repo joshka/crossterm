@@ -109,6 +109,9 @@
   input is read from: stdin if it's a terminal, otherwise `/dev/tty`. `terminal::size` asks that
   terminal too, before stdout and stderr. This only changes the result if stdin is a different
   terminal from `/dev/tty`.
+- Use the `COLUMNS` and `LINES` environment variables in `terminal::size` and `window_size` on Unix
+  when the terminal reports a size of 0x0, as serial lines and Emacs eshell do (#891). The size is
+  still 0x0 if they aren't set.
 - Fix F15 to F20 being reported as F13 to F17 on Unix when the terminal sends them as `CSI 28 ~` to
   `CSI 34 ~`, as macOS Terminal does for Shift+F7 to Shift+F12.
 - Reject a `+` in color strings when deserializing with serde, such as `#+f+f+f` or `ansi_(+5)`.
