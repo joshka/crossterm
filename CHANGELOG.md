@@ -93,6 +93,10 @@
 - Fix input on Unix staying unread until the next key press when it arrived together with a resize or
   a dropped `EventStream` (#1126, #1173), or was longer than one read, such as a large paste (#1142).
   Affects the default event source, without `use-dev-tty`.
+- Return an `UnexpectedEof` error from `event::poll`, `event::read` and `EventStream` on Unix when the
+  terminal is closed, instead of using 100% CPU (#793). `EventStream` ends after that error.
+- Fix `cursor::position` and `terminal::supports_keyboard_enhancement` retrying forever on Unix when
+  the terminal can't be read (#828, #793).
 - Fix `event::poll` blocking past its timeout on Unix when the terminal sends an unfinished escape
   sequence, such as `ESC [` for Alt+`[` (#1223).
 - Fix F15 to F20 being reported as F13 to F17 on Unix when the terminal sends them as `CSI 28 ~` to

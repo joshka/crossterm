@@ -250,6 +250,10 @@ use std::hash::Hash;
 /// Key releases on Windows don't count, unlike before 0.30. If your program uses releases, call
 /// [`poll_with`] with [`ReadOptions::with_key_releases`].
 ///
+/// Returns an error with `io::ErrorKind::UnexpectedEof` if the input reaches
+/// end of file (the terminal went away, or piped/redirected input was
+/// exhausted).
+///
 /// # Arguments
 ///
 /// * `timeout` - maximum waiting time for event availability. See [Long
@@ -380,6 +384,10 @@ pub fn poll_with(timeout: Duration, options: ReadOptions) -> std::io::Result<boo
 /// Key releases on Windows are not returned, so there is no need to check [`KeyEvent::kind`] to
 /// skip them, as there was before 0.30. If your program uses releases, call [`read_with`] with
 /// [`ReadOptions::with_key_releases`].
+///
+/// Returns an error with `io::ErrorKind::UnexpectedEof` if the input reaches
+/// end of file (the terminal went away, or piped/redirected input was
+/// exhausted).
 ///
 /// # Examples
 ///
