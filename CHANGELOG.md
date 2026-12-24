@@ -112,6 +112,8 @@
   `KeyEventState::KEYPAD` (#1169).
 - Fix emoji and other characters outside the Basic Multilingual Plane being dropped
   on Windows when pasted into Windows Terminal or inserted from the emoji panel (#1072).
+- Fix the next emoji being dropped on Windows after a character arrives with one of its two UTF-16
+  halves missing (#857).
 - Fix characters entered as Windows Alt codes being reported as key releases. The console
   delivers the character on the Alt key release, and it also uses Alt codes for pasted characters
   that the keyboard layout cannot type, so code that handles only key presses dropped them. They
