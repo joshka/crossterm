@@ -14,7 +14,7 @@ use crate::event::{
     internal::InternalEvent,
     source::{
         EventSource,
-        unix::{has_unread_input, input_closed_error},
+        unix::{has_unread_input, input_closed_error, next_wait},
     },
     sys::unix::parser::Parser,
 };
@@ -147,7 +147,7 @@ impl EventSource for UnixInternalEventSource {
         }
 
         loop {
-            match poll(&mut fds, timeout.leftover()) {
+            match poll(&mut fds, next_wait(&timeout, &self.parser)) {
                 Err(filedescriptor::Error::Poll(e)) | Err(filedescriptor::Error::Io(e)) => {
                     match e.kind() {
                         // retry on EINTR
@@ -175,10 +175,8 @@ impl EventSource for UnixInternalEventSource {
                     Err(_) if hung_up => return Err(input_closed_error()),
                     result => result?,
                 };
-                self.parser.advance(
-                    &self.tty_buffer[..read_count],
-                    read_count == TTY_BUFFER_SIZE,
-                );
+                self.parser
+                    .advance(&self.tty_buffer[..read_count], has_unread_input(&self.tty));
 
                 if let Some(event) = self.parser.next() {
                     return Ok(Some(event));
@@ -187,6 +185,11 @@ impl EventSource for UnixInternalEventSource {
                 // Poll again, even if time is up, until the input runs out or forms an event.
                 if read_count > 0 {
                     continue;
+                }
+            } else {
+                self.parser.release_expired();
+                if let Some(event) = self.parser.next() {
+                    return Ok(Some(event));
                 }
             }
             if fds[1].revents & POLLIN != 0 {
