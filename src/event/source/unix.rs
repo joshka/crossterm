@@ -10,28 +10,13 @@ pub(crate) use self::tty::UnixInternalEventSource;
 #[cfg(not(feature = "use-dev-tty"))]
 pub(crate) use self::mio::UnixInternalEventSource;
 
-use std::{
-    io,
-    time::{Duration, Instant},
-};
+use std::io;
 
-use crate::event::{sys::parser::Parser, timeout::PollTimeout};
 use crate::terminal::sys::file_descriptor::FileDesc;
 
 /// Whether `fd` has input that can be read without blocking.
 fn has_unread_input(fd: &FileDesc<'_>) -> bool {
     rustix::io::ioctl_fionread(fd).is_ok_and(|bytes| bytes > 0)
-}
-
-/// How long to wait for input: until time is up, or until an unfinished sequence is given up on.
-fn next_wait(timeout: &PollTimeout, parser: &Parser) -> Option<Duration> {
-    let release = parser
-        .deadline()
-        .map(|deadline| deadline.saturating_duration_since(Instant::now()));
-    match (timeout.leftover(), release) {
-        (Some(timeout), Some(release)) => Some(timeout.min(release)),
-        (timeout, release) => timeout.or(release),
-    }
 }
 
 /// The error for a terminal that has gone away, for example because its window was closed.
@@ -47,6 +32,7 @@ mod tests {
     use std::{
         io::{self, Write},
         os::unix::net::UnixStream,
+        time::{Duration, Instant},
     };
 
     use super::*;
