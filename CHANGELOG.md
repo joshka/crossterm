@@ -46,8 +46,8 @@
 - Implement `Ord` for `Event` and the types it contains, so they can be used as `BTreeMap` and
   `BTreeSet` keys (#951).
 - Add `cursor::position_to` to send the cursor position query to a caller-chosen writer on Unix
-  instead of stdout. `cursor::position` writes to stdout as before, and on Windows `position_to`
-  reads the console position and ignores the writer (#1231).
+  instead of the terminal that input is read from. On Windows `position_to` reads the console
+  position and ignores the writer (#1231).
 
 ## Changed ⚙️
 
@@ -77,6 +77,11 @@
   press, `EventStream::new` hung and `event::poll` returned `false`.
 - Fix `event::poll` blocking past its timeout on Unix when the terminal sends an unfinished escape
   sequence, such as `ESC [` for Alt+`[` (#1223).
+- Fix `cursor::position` and `terminal::supports_keyboard_enhancement` on Unix writing their queries
+  into a pipe or file when stdout is redirected (#652, #919). They now always go to the terminal that
+  input is read from: stdin if it's a terminal, otherwise `/dev/tty`. `terminal::size` asks that
+  terminal too, before stdout and stderr. This only changes the result if stdin is a different
+  terminal from `/dev/tty`.
 - Fix F15 to F20 being reported as F13 to F17 on Unix when the terminal sends them as `CSI 28 ~` to
   `CSI 34 ~`, as macOS Terminal does for Shift+F7 to Shift+F12.
 - Reject a `+` in color strings when deserializing with serde, such as `#+f+f+f` or `ansi_(+5)`.
