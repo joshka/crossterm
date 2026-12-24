@@ -16,7 +16,7 @@ use parking_lot::{Condvar, Mutex};
 use crate::event::source::unix::UnixInternalEventSource as Source;
 #[cfg(windows)]
 use crate::event::source::windows::WindowsEventSource as Source;
-#[cfg(feature = "event-stream")]
+#[cfg(all(feature = "event-stream", any(unix, windows)))]
 use crate::event::sys::Waker;
 use crate::event::{
     Event, ReadOptions, internal::InternalEvent, source::EventSource, timeout::PollTimeout,
@@ -27,8 +27,13 @@ use crate::query::PendingReplies;
 pub(crate) fn event_reader() -> &'static EventReader {
     static EVENT_READER: OnceLock<EventReader> = OnceLock::new();
     EVENT_READER.get_or_init(|| {
-        let source = Source::new().ok();
-        EventReader::new(source.map(|source| Box::new(source) as Box<dyn EventSource>))
+        #[cfg(any(unix, windows))]
+        let source = Source::new()
+            .ok()
+            .map(|source| Box::new(source) as Box<dyn EventSource>);
+        #[cfg(not(any(unix, windows)))]
+        let source = None;
+        EventReader::new(source)
     })
 }
 
@@ -40,7 +45,7 @@ pub(crate) fn event_reader() -> &'static EventReader {
 /// `EventStream` waits for input (#763).
 pub(crate) struct EventReader {
     source: Mutex<Option<Box<dyn EventSource>>>,
-    #[cfg(feature = "event-stream")]
+    #[cfg(all(feature = "event-stream", any(unix, windows)))]
     waker: Option<Waker>,
     state: Mutex<State>,
     /// Notified after the source was read, when `state` has changed and the source is free.
@@ -57,7 +62,7 @@ pub(crate) struct State {
 impl EventReader {
     pub(crate) fn new(source: Option<Box<dyn EventSource>>) -> Self {
         EventReader {
-            #[cfg(feature = "event-stream")]
+            #[cfg(all(feature = "event-stream", any(unix, windows)))]
             waker: source.as_ref().map(|source| source.waker()),
             source: Mutex::new(source),
             state: Mutex::default(),
@@ -75,7 +80,10 @@ impl EventReader {
     }
 
     /// Waits until there is an event, unless [`EventReader::cancel`] is called with `cancelled`.
-    #[cfg_attr(not(feature = "event-stream"), allow(dead_code))]
+    #[cfg_attr(
+        not(all(feature = "event-stream", any(unix, windows))),
+        allow(dead_code)
+    )]
     pub(crate) fn poll_unless_cancelled(
         &self,
         cancelled: &AtomicBool,
@@ -110,7 +118,7 @@ impl EventReader {
     }
 
     /// Ends a [`EventReader::poll_unless_cancelled`] in another thread.
-    #[cfg(feature = "event-stream")]
+    #[cfg(all(feature = "event-stream", any(unix, windows)))]
     pub(crate) fn cancel(&self, cancelled: &AtomicBool) {
         cancelled.store(true, Ordering::SeqCst);
         if let Some(waker) = &self.waker {
@@ -126,6 +134,14 @@ impl EventReader {
         timeout: Option<Duration>,
         mut ready: impl FnMut(&mut State) -> Option<T>,
     ) -> io::Result<Option<T>> {
+        // `PollTimeout` reads the clock, which panics on wasm32-unknown-unknown.
+        if cfg!(not(any(unix, windows))) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "reading events is not supported on this platform",
+            ));
+        }
+
         let timeout = PollTimeout::new(timeout);
         let mut state = self.state.lock();
         loop {
@@ -315,7 +331,7 @@ mod tests {
             Ok(self.events.pop_front().map(InternalEvent::Event))
         }
 
-        #[cfg(feature = "event-stream")]
+        #[cfg(all(feature = "event-stream", any(unix, windows)))]
         fn waker(&self) -> Waker {
             #[cfg(unix)]
             return source().unwrap().0.waker();
