@@ -172,14 +172,20 @@ impl Command for DisableFocusChange {
 /// This is not supported in older Windows terminals without
 /// [virtual terminal sequences](https://docs.microsoft.com/en-us/windows/console/console-virtual-terminal-sequences).
 ///
-/// On Windows, enabling bracketed paste temporarily enables VT input for the
-/// lifetime of this paired command. Windows Terminal and ConPTY may not
-/// preserve key-release information while VT input is active. These paired
-/// commands are queue boundaries on Windows and are not reference-counted;
-/// callers must pair each enable with a disable without relying on nesting.
-/// In ANSI-capable environments without a `CONIN$` console (for example,
-/// Git Bash or mintty), the ANSI command still runs and the Win32 mode side
-/// effect is skipped safely.
+/// On Windows, this turns on VT input until [`DisableBracketedPaste`], because the console marks
+/// pastes only in that mode. VT input alone loses key releases and turns Shift+Enter into Enter and
+/// Ctrl+Shift+letter into Ctrl+letter, so this also asks the console to report keys in full (Win32
+/// input mode). A program started with VT input already on still loses them.
+///
+/// The console window of Windows 10 doesn't mark pastes, so nothing changes there and pastes still
+/// arrive as keys. Windows Terminal does on Windows 10 too.
+///
+/// Always run [`DisableBracketedPaste`] before exiting, including after a panic. Otherwise the
+/// shell may get escape sequences instead of keys. The commands aren't counted: one disable ends
+/// any number of enables.
+///
+/// Without a Windows console, as in Git Bash or mintty, this only asks the terminal for bracketed
+/// paste.
 #[cfg(feature = "bracketed-paste")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnableBracketedPaste;
@@ -187,6 +193,10 @@ pub struct EnableBracketedPaste;
 #[cfg(feature = "bracketed-paste")]
 impl Command for EnableBracketedPaste {
     fn write_ansi(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        #[cfg(windows)]
+        if sys::windows::wants_key_reports() {
+            f.write_str(csi!("?9001h"))?;
+        }
         f.write_str(csi!("?2004h"))
     }
 
@@ -224,7 +234,12 @@ pub struct DisableBracketedPaste;
 #[cfg(feature = "bracketed-paste")]
 impl Command for DisableBracketedPaste {
     fn write_ansi(&self, f: &mut impl fmt::Write) -> fmt::Result {
-        f.write_str(csi!("?2004l"))
+        f.write_str(csi!("?2004l"))?;
+        #[cfg(windows)]
+        if sys::windows::wants_key_reports() {
+            f.write_str(csi!("?9001l"))?;
+        }
+        Ok(())
     }
 
     #[cfg(windows)]

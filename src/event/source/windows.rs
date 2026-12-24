@@ -7,7 +7,9 @@ use crate::event::{
     Event, KeyModifiers,
     sys::{
         parser::Parser,
-        windows::{ENABLE_VIRTUAL_TERMINAL_INPUT, parse::MouseButtonsPressed, poll::WinApiPoll},
+        windows::{
+            ENABLE_VIRTUAL_TERMINAL_INPUT, key_report, parse::MouseButtonsPressed, poll::WinApiPoll,
+        },
     },
 };
 
@@ -34,10 +36,15 @@ pub(crate) struct WindowsEventSource {
     vt_input: bool,
     /// Parses the escape sequences and text sent while VT input is on.
     parser: Parser,
+    /// Parses the text inside key reports. The console can send a whole paste that way, with a
+    /// report for each character of it and of the sequences around it.
+    report_parser: Parser,
     /// Events that arrived in the middle of an escape sequence. They follow the sequence's event.
     held_events: VecDeque<Event>,
     /// The first half of a surrogate pair in VT input.
     vt_surrogate: Option<u16>,
+    /// The same for text inside key reports, whose own characters come in between.
+    report_surrogate: Option<u16>,
     /// The character that conhost may repeat after an Alt code. See
     /// [`suppress_alt_numpad_duplicate`].
     alt_numpad_pending: Option<u16>,
@@ -60,8 +67,10 @@ impl WindowsEventSource {
             pending_records: Default::default(),
             vt_input: false,
             parser: Parser::default(),
+            report_parser: Parser::default(),
             held_events: VecDeque::new(),
             vt_surrogate: None,
+            report_surrogate: None,
             alt_numpad_pending: None,
             surrogate_buffer: None,
             mouse_buttons_pressed: MouseButtonsPressed::default(),
@@ -78,7 +87,13 @@ impl EventSource for WindowsEventSource {
                 return Ok(Some(InternalEvent::Event(event)));
             }
 
-            if self.poll.poll(self.parser.next_wait(&poll_timeout))? == Some(true) {
+            let parser_wait = self.parser.next_wait(&poll_timeout);
+            let report_wait = self.report_parser.next_wait(&poll_timeout);
+            let wait = match (parser_wait, report_wait) {
+                (Some(parser), Some(report)) => Some(parser.min(report)),
+                (parser, report) => parser.or(report),
+            };
+            if self.poll.poll(wait)? == Some(true) {
                 let mode = self.console_mode.mode()?;
                 let records = self.console.read_console_input()?;
                 if !records.is_empty() {
@@ -89,6 +104,7 @@ impl EventSource for WindowsEventSource {
                 }
             } else {
                 self.parser.release_expired();
+                self.report_parser.release_expired();
                 if let Some(event) = self.next_parsed_event() {
                     return Ok(Some(InternalEvent::Event(event)));
                 }
@@ -121,14 +137,13 @@ impl WindowsEventSource {
             }
         }
 
-        if !self.parser.has_unfinished_sequence()
-            || self.console.number_of_console_input_events()? > 0
-        {
+        if !self.has_unfinished_sequence() || self.console.number_of_console_input_events()? > 0 {
             return Ok(None);
         }
         // The console writes a whole sequence at once, so a lone ESC is the Escape key. Don't make
         // other events wait for a longer sequence, which may never be finished.
         self.parser.flush();
+        self.report_parser.flush();
         Ok(self
             .next_parsed_event()
             .or_else(|| self.held_events.pop_front()))
@@ -136,13 +151,59 @@ impl WindowsEventSource {
 
     /// Returns the next event in order, or `None` while a sequence is unfinished.
     fn next_parsed_event(&mut self) -> Option<Event> {
-        if let Some(InternalEvent::Event(event)) = self.parser.next() {
-            return Some(event);
+        loop {
+            if let Some(InternalEvent::Event(event)) = self.report_parser.next() {
+                return Some(event);
+            }
+            let Some(InternalEvent::Event(event)) = self.parser.next() else {
+                break;
+            };
+            if let Some(event) = self.unwrap_key_reports(event) {
+                return Some(event);
+            }
         }
-        if self.parser.has_unfinished_sequence() {
+        if self.has_unfinished_sequence() {
             return None;
         }
         self.held_events.pop_front()
+    }
+
+    fn has_unfinished_sequence(&self) -> bool {
+        self.parser.has_unfinished_sequence() || self.report_parser.has_unfinished_sequence()
+    }
+
+    /// Turns a key report into the event for its key. Other events stay as they are.
+    ///
+    /// Returns `None` if the report has no event, or if it holds text, which goes to
+    /// `report_parser`.
+    fn unwrap_key_reports(&mut self, event: Event) -> Option<Event> {
+        let key = match event {
+            #[cfg(feature = "bracketed-paste")]
+            Event::Paste(text) => {
+                return Some(Event::Paste(key_report::unwrap_whitespace(text)));
+            }
+            Event::Unknown(sequence) => match key_report::decode(sequence.as_bytes()) {
+                Some(key) => key,
+                None => return Some(Event::Unknown(sequence)),
+            },
+            event => return Some(event),
+        };
+
+        // A record without a virtual key is a character of a paste or of a sequence. Keys that the
+        // console sends in the middle of either are too.
+        let has_modifiers = !KeyModifiers::from(&key.control_key_state).is_empty();
+        let is_key = key.virtual_key_code != 0 || has_modifiers;
+        if is_key && !self.report_parser.has_unfinished_sequence() {
+            return handle_key_event(key, &mut self.surrogate_buffer);
+        }
+        if is_vt_text(&key) {
+            advance_utf16(
+                &mut self.report_parser,
+                &mut self.report_surrogate,
+                key.u_char,
+            );
+        }
+        None
     }
 
     fn parse_record(&mut self, record: InputRecord) -> Option<Event> {
@@ -166,10 +227,7 @@ impl WindowsEventSource {
             return None;
         }
         if is_vt_text(&key) {
-            let ch = decode_utf16_unit(&mut self.vt_surrogate, key.u_char)?;
-            let mut utf8 = [0; 4];
-            self.parser
-                .advance(ch.encode_utf8(&mut utf8).as_bytes(), true);
+            advance_utf16(&mut self.parser, &mut self.vt_surrogate, key.u_char);
             return None;
         }
         // Some versions of conhost send a press and a release for each character of a paste and of
@@ -203,6 +261,14 @@ impl WindowsEventSource {
     }
 }
 
+/// Passes one UTF-16 unit of VT input to the parser, once the character is complete.
+fn advance_utf16(parser: &mut Parser, surrogate_buffer: &mut Option<u16>, unit: u16) {
+    if let Some(ch) = decode_utf16_unit(surrogate_buffer, unit) {
+        let mut utf8 = [0; 4];
+        parser.advance(ch.encode_utf8(&mut utf8).as_bytes(), true);
+    }
+}
+
 /// Whether a key record carries a character of VT input.
 fn is_vt_text(key: &KeyEventRecord) -> bool {
     // Characters that the keyboard layout can't type arrive on the release of the Alt key.
@@ -219,7 +285,10 @@ mod tests {
     use crossterm_winapi::{Handle, InputRecord};
     use serial_test::serial;
     #[cfg(feature = "bracketed-paste")]
-    use winapi::um::winuser::{VK_MENU, VK_UP};
+    use winapi::um::{
+        wincon::ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+        winuser::{VK_MENU, VK_RETURN, VK_UP},
+    };
     use winapi::um::{
         wincon::{
             FOCUS_EVENT, FlushConsoleInputBuffer, INPUT_RECORD, KEY_EVENT, SHIFT_PRESSED,
@@ -230,7 +299,10 @@ mod tests {
 
     use super::WindowsEventSource;
     #[cfg(feature = "bracketed-paste")]
-    use crate::event::sys::windows::{disable_bracketed_paste, enable_bracketed_paste};
+    use crate::event::{
+        DisableBracketedPaste, EnableBracketedPaste,
+        sys::windows::{disable_bracketed_paste, enable_bracketed_paste},
+    };
     use crate::event::{
         Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, internal::InternalEvent,
         source::EventSource,
@@ -448,6 +520,125 @@ mod tests {
         assert_eq!(first, Some(InternalEvent::Event(up)));
         assert_eq!(second, Some(InternalEvent::Event(paste)));
         assert_eq!(after, before);
+    }
+
+    #[test]
+    #[serial]
+    fn key_reports_keep_modifiers_and_releases() {
+        clear_console_input();
+        let mut source = WindowsEventSource::new().unwrap();
+        source.vt_input = true;
+        source.pending_records = vt_records(
+            "\x1b[13;28;13;1;16;1_\x1b[13;28;13;0;16;1_\x1b[67;46;3;1;24;1_\x1b[1;5D\x1b[27;1;27;1;0;1_",
+        );
+
+        let shift_enter = KeyEvent::shift(KeyCode::Enter);
+        for event in [
+            shift_enter,
+            shift_enter.with_kind(KeyEventKind::Release),
+            KeyEvent::new(
+                KeyCode::Char('C'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            KeyEvent::ctrl(KeyCode::Left),
+            KeyCode::Esc.into(),
+        ] {
+            assert_eq!(source.next_pending_event().unwrap(), Some(event.into()));
+        }
+        assert_eq!(source.next_pending_event().unwrap(), None);
+    }
+
+    /// Windows Terminal 1.18 sends a press and a release report for each character of a paste and of
+    /// the sequences around it.
+    #[test]
+    #[serial]
+    #[cfg(feature = "bracketed-paste")]
+    fn paste_in_key_reports_is_one_event() {
+        clear_console_input();
+        let text = "\r\n有\t🦀\x1b[13;28;13;1;0;1_\x1b[13;28;13;0;0;1_\n";
+        let mut reports = String::new();
+        for unit in format!("\x1b[200~{text}\x1b[201~").encode_utf16() {
+            reports += &format!("\x1b[0;0;{unit};1;0;1_\x1b[0;0;{unit};0;0;1_");
+        }
+        let mut source = WindowsEventSource::new().unwrap();
+        source.vt_input = true;
+        source.pending_records = vt_records(&(reports + "\x1b[13;28;13;1;16;1_"));
+
+        let paste = Event::Paste(text.to_string());
+        let shift_enter = KeyEvent::shift(KeyCode::Enter);
+        assert_eq!(source.next_pending_event().unwrap(), Some(paste));
+        assert_eq!(
+            source.next_pending_event().unwrap(),
+            Some(shift_enter.into())
+        );
+        assert_eq!(source.next_pending_event().unwrap(), None);
+    }
+
+    /// Windows Terminal 1.24 sends a paste as it is, except for whitespace.
+    #[test]
+    #[serial]
+    #[cfg(feature = "bracketed-paste")]
+    fn key_reports_for_whitespace_stay_in_the_paste() {
+        clear_console_input();
+        let mut source = WindowsEventSource::new().unwrap();
+        source.vt_input = true;
+        source.pending_records =
+            vt_records("\x1b[200~a\x1b[13;28;13;1;0;1_\x1b[13;28;13;0;0;1_b\x1b[201~");
+
+        let paste = Event::Paste("a\rb".to_string());
+        assert_eq!(source.next_pending_event().unwrap(), Some(paste));
+        assert_eq!(source.next_pending_event().unwrap(), None);
+    }
+
+    /// Goes through the console, which turns the keys into reports.
+    #[test]
+    #[serial]
+    #[cfg(feature = "bracketed-paste")]
+    fn console_keeps_shift_enter_while_bracketed_paste_is_enabled() {
+        let input_mode = ConsoleMode::from(Handle::current_in_handle().unwrap());
+        let output_mode = ConsoleMode::from(Handle::current_out_handle().unwrap());
+        let input_before = input_mode.mode().unwrap();
+        let output_before = output_mode.mode().unwrap();
+        let mut console = std::fs::OpenOptions::new()
+            .write(true)
+            .open("CONOUT$")
+            .unwrap();
+        output_mode
+            .set_mode(output_before | ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+            .unwrap();
+        crate::execute!(console, EnableBracketedPaste).unwrap();
+
+        let mut press = key_record(VK_RETURN, '\r' as u16, true);
+        let mut release = key_record(VK_RETURN, '\r' as u16, false);
+        for record in [&mut press, &mut release] {
+            // SAFETY: `key_record` returns a KEY_EVENT record.
+            unsafe { record.Event.KeyEvent_mut() }.dwControlKeyState = SHIFT_PRESSED;
+        }
+        write_console_records(&[press, release]);
+        let mut source = WindowsEventSource::new().unwrap();
+        let events = [(); 3].map(|()| source.try_read(Some(Duration::ZERO)).unwrap());
+
+        crate::execute!(console, DisableBracketedPaste).unwrap();
+        write_console_records(&[press]);
+        let after_disable = source.try_read(Some(Duration::ZERO)).unwrap();
+        let input_after = input_mode.mode().unwrap();
+        output_mode.set_mode(output_before).unwrap();
+
+        let shift_enter = KeyEvent::shift(KeyCode::Enter);
+        let shift_enter_release = shift_enter.with_kind(KeyEventKind::Release);
+        assert_eq!(
+            events,
+            [
+                Some(InternalEvent::Event(shift_enter.into())),
+                Some(InternalEvent::Event(shift_enter_release.into())),
+                None,
+            ]
+        );
+        assert_eq!(
+            after_disable,
+            Some(InternalEvent::Event(shift_enter.into()))
+        );
+        assert_eq!(input_after, input_before);
     }
 
     /// Text as the console sends it while VT input is on: one press for each UTF-16 unit.
