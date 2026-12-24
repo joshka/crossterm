@@ -97,6 +97,8 @@
   terminal is closed, instead of using 100% CPU (#793). `EventStream` ends after that error.
 - Fix `cursor::position` and `terminal::supports_keyboard_enhancement` retrying forever on Unix when
   the terminal can't be read (#828, #793).
+- Fix dropping an `EventStream` sometimes leaving its thread waiting for input. Until the next key
+  press, `EventStream::new` hung and `event::poll` returned `false`.
 - Fix `event::poll` blocking past its timeout on Unix when the terminal sends an unfinished escape
   sequence, such as `ESC [` for Alt+`[` (#1223).
 - Fix F15 to F20 being reported as F13 to F17 on Unix when the terminal sends them as `CSI 28 ~` to
