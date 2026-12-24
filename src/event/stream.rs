@@ -14,12 +14,7 @@ use std::{
 use futures_core::stream::Stream;
 use parking_lot::Mutex;
 
-use crate::event::{
-    Event, ReadOptions,
-    filter::EventFilter,
-    internal::{self, InternalEvent},
-    sys::Waker,
-};
+use crate::event::{Event, ReadOptions, read::event_reader};
 
 /// A stream of `Result<Event>`.
 ///
@@ -41,12 +36,11 @@ use crate::event::{
 /// runtime's worker or blocking threads.
 #[derive(Debug)]
 pub struct EventStream {
-    filter: EventFilter,
-    poll_internal_waker: Waker,
+    options: ReadOptions,
     stream_state: Arc<Mutex<StreamState>>,
     pending_wake: Arc<PendingWake>,
     stream_wake_task_should_shutdown: Arc<AtomicBool>,
-    task_sender: SyncSender<EventFilter>,
+    task_sender: SyncSender<ReadOptions>,
 }
 
 #[derive(Debug)]
@@ -89,24 +83,14 @@ impl Default for EventStream {
         let worker_should_shutdown = stream_wake_task_should_shutdown.clone();
 
         thread::spawn(move || {
-            while let Ok(filter) = receiver.recv() {
-                loop {
-                    match internal::poll_unless_cancelled(&worker_should_shutdown, &filter) {
-                        Ok(true) => break,
-                        Ok(false) => {}
-                        Err(error) => {
-                            let mut state = worker_state.lock();
-                            if matches!(*state, StreamState::Active)
-                                && !worker_should_shutdown.load(Ordering::SeqCst)
-                            {
-                                *state = StreamState::Error(error);
-                            }
-                            break;
-                        }
-                    }
-
-                    if worker_should_shutdown.load(Ordering::SeqCst) {
-                        break;
+            while let Ok(options) = receiver.recv() {
+                let result = event_reader().poll_unless_cancelled(&worker_should_shutdown, options);
+                if let Err(error) = result {
+                    let mut state = worker_state.lock();
+                    if matches!(*state, StreamState::Active)
+                        && !worker_should_shutdown.load(Ordering::SeqCst)
+                    {
+                        *state = StreamState::Error(error);
                     }
                 }
                 worker_wake.wake();
@@ -114,8 +98,7 @@ impl Default for EventStream {
         });
 
         EventStream {
-            filter: EventFilter::default(),
-            poll_internal_waker: internal::lock_event_reader().waker(),
+            options: ReadOptions::new(),
             stream_state,
             pending_wake,
             stream_wake_task_should_shutdown,
@@ -194,7 +177,7 @@ impl EventStream {
     /// ```
     pub fn with_options(options: ReadOptions) -> EventStream {
         let mut stream = EventStream::default();
-        stream.filter = EventFilter(options);
+        stream.options = options;
         stream
     }
 }
@@ -227,17 +210,14 @@ impl PendingWake {
 // 1. futures::Stream waker
 //
 // Stream::poll_next can return Poll::Pending which means that there's no
-// event available. We are going to spawn a thread with the
-// poll_internal(None, &filter) call. This call blocks until an
-// event is available and then we have to wake up the executor with notification
-// that the task can be resumed.
+// event available. We are going to spawn a thread that waits for an event and
+// then wakes up the executor with a notification that the task can be resumed.
 //
-// 2. poll_internal waker
+// 2. EventReader waker
 //
-// There's no event available, Poll::Pending was returned, stream waker thread
-// is up and sitting in the poll_internal. User wants to drop the EventStream.
-// We have to wake up the poll_internal (force it to return Ok(false)) and quit
-// the thread before we drop.
+// There's no event available, Poll::Pending was returned, and the thread is
+// waiting. User wants to drop the EventStream. EventReader::cancel makes the
+// thread stop waiting, so that it can quit.
 impl Stream for EventStream {
     type Item = io::Result<Event>;
 
@@ -246,20 +226,15 @@ impl Stream for EventStream {
             return result;
         }
 
-        match internal::poll(Some(Duration::from_secs(0)), &self.filter) {
-            Ok(true) => match internal::read(&self.filter) {
-                Ok(InternalEvent::Event(event)) => Poll::Ready(Some(Ok(event))),
-                Err(error) => self.stream_state.lock().report_error(error),
-                #[cfg(unix)]
-                _ => unreachable!(),
-            },
-            Ok(false) => {
+        match event_reader().read(Some(Duration::ZERO), self.options) {
+            Ok(Some(event)) => Poll::Ready(Some(Ok(event))),
+            Ok(None) => {
                 let mut state = self.stream_state.lock();
                 if let Some(result) = state.take_result() {
                     return result;
                 }
                 if self.pending_wake.register(cx.waker()) {
-                    let _ = self.task_sender.send(self.filter);
+                    let _ = self.task_sender.send(self.options);
                 }
                 Poll::Pending
             }
@@ -270,9 +245,7 @@ impl Stream for EventStream {
 
 impl Drop for EventStream {
     fn drop(&mut self) {
-        self.stream_wake_task_should_shutdown
-            .store(true, Ordering::SeqCst);
-        let _ = self.poll_internal_waker.wake();
+        event_reader().cancel(&self.stream_wake_task_should_shutdown);
     }
 }
 
