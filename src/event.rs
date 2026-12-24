@@ -161,7 +161,7 @@ pub(crate) mod filter;
 pub(crate) mod internal;
 pub(crate) mod read;
 pub(crate) mod source;
-#[cfg(feature = "event-stream")]
+#[cfg(all(feature = "event-stream", any(unix, windows)))]
 pub(crate) mod stream;
 pub(crate) mod sys;
 pub(crate) mod timeout;
@@ -172,7 +172,7 @@ mod key_event;
 mod modifiers;
 mod mouse;
 
-#[cfg(feature = "event-stream")]
+#[cfg(all(feature = "event-stream", any(unix, windows)))]
 pub use stream::EventStream;
 
 #[cfg(feature = "bracketed-paste")]

@@ -4,7 +4,7 @@ use std::{collections::vec_deque::VecDeque, io, time::Duration};
 use crate::event::source::unix::UnixInternalEventSource;
 #[cfg(windows)]
 use crate::event::source::windows::WindowsEventSource;
-#[cfg(feature = "event-stream")]
+#[cfg(all(feature = "event-stream", any(unix, windows)))]
 use crate::event::sys::Waker;
 use crate::event::{
     filter::Filter, internal::InternalEvent, source::EventSource, timeout::PollTimeout,
@@ -23,7 +23,12 @@ impl Default for InternalEventReader {
         let source = WindowsEventSource::new();
         #[cfg(unix)]
         let source = UnixInternalEventSource::new();
+        // There is no event source on other targets; `poll` reports the
+        // missing reader as an error.
+        #[cfg(not(any(unix, windows)))]
+        let source: Option<Box<dyn EventSource>> = None;
 
+        #[cfg(any(unix, windows))]
         let source = source.ok().map(|x| Box::new(x) as Box<dyn EventSource>);
 
         InternalEventReader {
@@ -36,7 +41,7 @@ impl Default for InternalEventReader {
 
 impl InternalEventReader {
     /// Returns a `Waker` allowing to wake/force the `poll` method to return `Ok(false)`.
-    #[cfg(feature = "event-stream")]
+    #[cfg(all(feature = "event-stream", any(unix, windows)))]
     pub(crate) fn waker(&self) -> Waker {
         self.source.as_ref().expect("reader source not set").waker()
     }
@@ -476,7 +481,7 @@ mod tests {
             Ok(None)
         }
 
-        #[cfg(feature = "event-stream")]
+        #[cfg(all(feature = "event-stream", any(unix, windows)))]
         fn waker(&self) -> super::super::sys::Waker {
             unimplemented!();
         }

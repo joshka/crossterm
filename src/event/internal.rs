@@ -31,6 +31,14 @@ pub(crate) fn poll<F>(timeout: Option<Duration>, filter: &F) -> std::io::Result<
 where
     F: Filter,
 {
+    // `PollTimeout` reads the clock, which panics on wasm32-unknown-unknown.
+    if cfg!(not(any(unix, windows))) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "reading events is not supported on this platform",
+        ));
+    }
+
     let (mut reader, timeout) = if let Some(timeout) = timeout {
         let poll_timeout = PollTimeout::new(Some(timeout));
         let reader = match try_lock_event_reader_for(timeout) {
@@ -67,6 +75,8 @@ where
 /// Encapsulates publicly available `Event` with additional internal
 /// events that shouldn't be publicly available to the crate users.
 #[derive(Debug, PartialOrd, PartialEq, Hash, Clone, Eq)]
+// Never constructed on targets without an event source.
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 pub(crate) enum InternalEvent {
     /// An event.
     Event(Event),

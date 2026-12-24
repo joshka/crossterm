@@ -50,6 +50,9 @@
   `key == KeyEvent::ctrl('c')`.
 - Implement `Ord` for `Event` and the types it contains, so they can be used as `BTreeMap` and
   `BTreeSet` keys (#951).
+- Compile on targets that are neither Unix nor Windows, such as `wasm32-unknown-unknown`, for
+  libraries that only use styles, commands and event types. Functions that need a terminal return an
+  `Unsupported` error there, and `EventStream` isn't available (#1066).
 - Report pastes as a single `Event::Paste` on Windows while `EnableBracketedPaste` is active, in
   Windows Terminal, current conhost and other terminals that mark pastes (#737, #962, #1030).
 - Add `cursor::position_to` to send the cursor position query to a caller-chosen writer on Unix
