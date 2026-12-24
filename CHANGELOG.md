@@ -152,6 +152,11 @@
   attributes (#831).
 - Fix `execute!` evaluating its writer twice, which panicked with a `RefCell` borrow, such as
   `execute!(writer.borrow_mut(), ..)`, and deadlocked with a `Mutex` lock.
+- Fix `poll(Duration::ZERO)` on Windows returning `false` while console input is still
+  queued. A console record that maps to no event, such as the Shift key record before a pasted
+  capital letter, ended the poll instead of the reader moving on to the next record (#1184).
+- Read all waiting console input at once on Windows, which makes large pastes faster (#1226). Input
+  that arrived before the app stops reading events is no longer left for the next program.
 
 # Version 0.29
 
