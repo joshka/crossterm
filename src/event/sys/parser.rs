@@ -17,7 +17,7 @@ use std::{
 use crate::event::{
     EscapeSequence, Event, KeyCode, KeyEvent, KeyModifiers, SequenceKind,
     internal::InternalEvent,
-    sys::unix::{
+    sys::{
         frame::{Framer, Kind, Step},
         parse::parse_event,
     },

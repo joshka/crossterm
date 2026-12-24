@@ -16,7 +16,7 @@ use crate::event::{
         EventSource,
         unix::{has_unread_input, input_closed_error, next_wait},
     },
-    sys::unix::parser::Parser,
+    sys::parser::Parser,
 };
 use crate::terminal::sys::file_descriptor::{FileDesc, tty_fd};
 
