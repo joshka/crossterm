@@ -203,7 +203,6 @@ macro_rules! impl_is_variant {
     };
 }
 
-pub(crate) mod filter;
 pub(crate) mod internal;
 pub(crate) mod read;
 pub(crate) mod source;
@@ -236,7 +235,7 @@ pub use mouse::{MouseButton, MouseEvent, MouseEventKind};
 pub use read_options::ReadOptions;
 pub use sequence::{EscapeSequence, SequenceKind};
 
-use crate::event::{filter::EventFilter, internal::InternalEvent};
+use crate::event::read::event_reader;
 use std::time::Duration;
 
 use std::hash::Hash;
@@ -331,7 +330,8 @@ pub fn poll(timeout: Duration) -> std::io::Result<bool> {
 ///
 /// Returns `Ok(true)` as soon as an event is available, and `Ok(false)` if none arrives in time.
 /// `Ok(true)` guarantees that a following [`read_with`] with the same options won't block. Events
-/// that the options leave out are discarded and don't end the wait.
+/// that the options leave out don't end the wait. They stay available to a [`read_with`] that asks
+/// for them, and are discarded by one that doesn't.
 ///
 /// A zero `timeout` returns at once. A timeout longer than 100 million seconds (about three
 /// years), such as [`Duration::MAX`], never expires.
@@ -371,7 +371,7 @@ pub fn poll(timeout: Duration) -> std::io::Result<bool> {
 /// }
 /// ```
 pub fn poll_with(timeout: Duration, options: ReadOptions) -> std::io::Result<bool> {
-    internal::poll(Some(timeout), &EventFilter(options))
+    event_reader().poll(Some(timeout), options)
 }
 
 /// Reads a single [`Event`].
@@ -465,10 +465,10 @@ pub fn read() -> std::io::Result<Event> {
 /// }
 /// ```
 pub fn read_with(options: ReadOptions) -> std::io::Result<Event> {
-    match internal::read(&EventFilter(options))? {
-        InternalEvent::Event(event) => Ok(event),
-        #[cfg(unix)]
-        _ => unreachable!(),
+    loop {
+        if let Some(event) = event_reader().read(None, options)? {
+            return Ok(event);
+        }
     }
 }
 
@@ -541,12 +541,7 @@ pub fn try_read() -> Option<Event> {
 /// }
 /// ```
 pub fn try_read_with(options: ReadOptions) -> Option<Event> {
-    match internal::try_read(&EventFilter(options)) {
-        Some(InternalEvent::Event(event)) => Some(event),
-        None => None,
-        #[cfg(unix)]
-        _ => unreachable!(),
-    }
+    event_reader().try_read(options)
 }
 
 /// Represents an event.

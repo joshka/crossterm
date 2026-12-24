@@ -4,14 +4,8 @@ use std::{
 };
 
 use crate::{
-    event::{
-        filter::CursorPositionFilter,
-        internal::{self, InternalEvent},
-    },
-    terminal::{
-        disable_raw_mode, enable_raw_mode,
-        sys::{file_descriptor::write_query, is_raw_mode_enabled},
-    },
+    event::EscapeSequence,
+    query::{Query, QueryBatch, unix::InputTerminal},
 };
 
 /// Returns the cursor position (column, row).
@@ -21,27 +15,11 @@ use crate::{
 /// The `ESC [ 6 n` query is written to the terminal that input is read from, even if stdout is
 /// redirected. Use [`position_to`] to write it elsewhere.
 ///
-/// On unix systems, this function will block and possibly time out while
-/// [`crossterm::event::read`](crate::event::read) or [`crossterm::event::poll`](crate::event::poll)
-/// are being called.
+/// Fails after two seconds without a reply. Other threads can wait for events at the same time.
 ///
 /// Returns an error if the terminal input reaches end of file.
 pub fn position() -> io::Result<(u16, u16)> {
     position_to(&mut InputTerminal)
-}
-
-/// Writes queries to the terminal that input is read from.
-struct InputTerminal;
-
-impl Write for InputTerminal {
-    fn write(&mut self, query: &[u8]) -> io::Result<usize> {
-        write_query(query)?;
-        Ok(query.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 /// Returns the cursor position (column, row) after writing the position query to `out`.
@@ -53,104 +31,34 @@ impl Write for InputTerminal {
 /// this to send the query along with buffered output, or through a connection that forwards it to
 /// the terminal.
 ///
-/// On unix systems, this function will block and possibly time out while
-/// [`crossterm::event::read`](crate::event::read) or [`crossterm::event::poll`](crate::event::poll)
-/// are being called.
+/// Fails after two seconds without a reply. Other threads can wait for events at the same time.
 pub fn position_to(out: &mut dyn Write) -> io::Result<(u16, u16)> {
-    if is_raw_mode_enabled() {
-        read_position_raw(out)
-    } else {
-        read_position(out)
-    }
+    let mut batch = QueryBatch::new(Duration::from_secs(2));
+    let position = batch.add(CursorPosition);
+    batch.execute_to(out)?.take(position).ok_or_else(|| {
+        Error::other("The cursor position could not be read within a normal duration")
+    })
 }
 
-fn read_position(out: &mut dyn Write) -> io::Result<(u16, u16)> {
-    enable_raw_mode()?;
-    let pos = read_position_raw(out);
-    disable_raw_mode()?;
-    pos
-}
+/// Device status report 6, `ESC [ 6 n`. The reply is `ESC [ row ; column R`, counted from 1.
+struct CursorPosition;
 
-fn read_position_raw(out: &mut dyn Write) -> io::Result<(u16, u16)> {
-    // Discard any buffered cursor-position replies from earlier `ESC[6n` requests so the
-    // position returned below corresponds to the fresh request we are about to send.
-    // Poll with a zero timeout to drain only already-available events without blocking.
-    while internal::poll(Some(Duration::ZERO), &CursorPositionFilter)? {
-        internal::read(&CursorPositionFilter)?;
+impl Query for CursorPosition {
+    type Reply = (u16, u16);
+
+    fn request(&self) -> Vec<u8> {
+        b"\x1B[6n".to_vec()
     }
 
-    // Use `ESC [ 6 n` to and retrieve the cursor position.
-    out.write_all(b"\x1B[6n")?;
-    out.flush()?;
-
-    wait_for_position_response(
-        |timeout| internal::poll(timeout, &CursorPositionFilter),
-        || internal::read(&CursorPositionFilter),
-    )
-}
-
-/// Waits for the terminal's reply to a cursor position request.
-///
-/// Errors from `poll` are not retried: a dead tty makes `poll` fail immediately
-/// instead of waiting for its timeout, so retrying busy-loops forever.
-fn wait_for_position_response<P, R>(mut poll: P, mut read: R) -> io::Result<(u16, u16)>
-where
-    P: FnMut(Option<Duration>) -> io::Result<bool>,
-    R: FnMut() -> io::Result<InternalEvent>,
-{
-    loop {
-        match poll(Some(Duration::from_millis(2000))) {
-            Ok(true) => {
-                if let Ok(InternalEvent::CursorPosition(x, y)) = read() {
-                    return Ok((x, y));
-                }
-            }
-            Ok(false) => {
-                return Err(Error::other(
-                    "The cursor position could not be read within a normal duration",
-                ));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-#[cfg(test)]
-mod response_tests {
-    use super::*;
-
-    #[test]
-    fn position_response_is_returned() {
-        let result =
-            wait_for_position_response(|_| Ok(true), || Ok(InternalEvent::CursorPosition(3, 4)));
-        assert_eq!(result.unwrap(), (3, 4));
-    }
-
-    #[test]
-    fn poll_timeout_is_an_error() {
-        let result = wait_for_position_response(
-            |_| Ok(false),
-            || panic!("read must not be called when poll reports no event"),
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn poll_error_is_propagated_not_retried() {
-        let mut polls = 0;
-        let result = wait_for_position_response(
-            |_| {
-                polls += 1;
-                if polls == 1 {
-                    Err(Error::other("Input/output error (EIO)"))
-                } else {
-                    Ok(true)
-                }
-            },
-            || Ok(InternalEvent::CursorPosition(1, 1)),
-        );
-        assert!(result.is_err());
-        assert_eq!(polls, 1, "poll must not be retried after an error");
+    fn parse(&self, reply: &EscapeSequence) -> Option<(u16, u16)> {
+        let text = std::str::from_utf8(reply.as_bytes()).ok()?;
+        let (row, column) = text
+            .strip_prefix("\x1B[")?
+            .strip_suffix('R')?
+            .split_once(';')?;
+        let row: u16 = row.parse().ok()?;
+        let column: u16 = column.parse().ok()?;
+        Some((column.saturating_sub(1), row.saturating_sub(1)))
     }
 }
 
@@ -163,8 +71,15 @@ mod tests {
     };
 
     use super::*;
-    use crate::terminal::sys::unix::tests::{
-        assert_no_controlling_terminal, child_test, detach_controlling_terminal, terminal_with_size,
+    use crate::terminal::{
+        enable_raw_mode,
+        sys::{
+            is_raw_mode_enabled,
+            unix::tests::{
+                assert_no_controlling_terminal, child_test, detach_controlling_terminal,
+                terminal_with_size,
+            },
+        },
     };
 
     // Each parent runs an ignored test in a child process with a private PTY on stdin and no
