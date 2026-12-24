@@ -143,6 +143,12 @@ fn query_keyboard_enhancement_flags_raw() -> io::Result<Option<KeyboardEnhanceme
     // ESC [ c          Query primary device attributes.
     const QUERY: &[u8] = b"\x1B[?u\x1B[c";
 
+    // Discard replies to earlier queries. This also fails if the terminal is closed, when opening
+    // /dev/tty would block forever on macOS.
+    while internal::poll(Some(Duration::ZERO), &KeyboardEnhancementFlagsFilter)? {
+        internal::read(&KeyboardEnhancementFlagsFilter)?;
+    }
+
     let result = File::options()
         .write(true)
         .open("/dev/tty")
@@ -156,28 +162,19 @@ fn query_keyboard_enhancement_flags_raw() -> io::Result<Option<KeyboardEnhanceme
         stdout.flush()?;
     }
 
-    loop {
-        match internal::poll(
-            Some(Duration::from_millis(2000)),
-            &KeyboardEnhancementFlagsFilter,
-        ) {
-            Ok(true) => {
-                match internal::read(&KeyboardEnhancementFlagsFilter) {
-                    Ok(InternalEvent::KeyboardEnhancementFlags(current_flags)) => {
-                        // Flush DA1 if the terminal sent it. Do not block forever when it did not.
-                        flush_primary_device_attributes(Duration::from_millis(2000));
-                        return Ok(Some(current_flags));
-                    }
-                    _ => return Ok(None),
-                }
-            }
-            Ok(false) => {
-                return Err(io::Error::other(
-                    "The keyboard enhancement status could not be read within a normal duration",
-                ));
-            }
-            Err(_) => {}
+    let timeout = Duration::from_millis(2000);
+    if !internal::poll(Some(timeout), &KeyboardEnhancementFlagsFilter)? {
+        return Err(io::Error::other(
+            "The keyboard enhancement status could not be read within a normal duration",
+        ));
+    }
+    match internal::read(&KeyboardEnhancementFlagsFilter) {
+        Ok(InternalEvent::KeyboardEnhancementFlags(current_flags)) => {
+            // Flush DA1 if the terminal sent it. Do not block forever when it did not.
+            flush_primary_device_attributes(timeout);
+            Ok(Some(current_flags))
         }
+        _ => Ok(None),
     }
 }
 

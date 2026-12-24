@@ -6,11 +6,18 @@ use signal_hook::low_level::pipe;
 
 use crate::event::Event;
 use crate::event::timeout::PollTimeout;
-use filedescriptor::{POLLIN, poll, pollfd};
+use filedescriptor::{POLLERR, POLLHUP, POLLIN, poll, pollfd};
 
 #[cfg(feature = "event-stream")]
 use crate::event::sys::Waker;
-use crate::event::{internal::InternalEvent, source::EventSource, sys::unix::parse::parse_event};
+use crate::event::{
+    internal::InternalEvent,
+    source::{
+        EventSource,
+        unix::{has_unread_input, input_closed_error},
+    },
+    sys::unix::parse::parse_event,
+};
 use crate::terminal::sys::file_descriptor::{FileDesc, tty_fd};
 
 /// Holds a prototypical Waker and a receiver we can wait on when doing select().
@@ -71,6 +78,23 @@ impl UnixInternalEventSource {
             #[cfg(feature = "event-stream")]
             wake_pipe: WakePipe::new()?,
         })
+    }
+}
+
+impl UnixInternalEventSource {
+    /// Whether the terminal has gone away, after a read that returned no bytes.
+    ///
+    /// Only needed on macOS, where `poll` uses `select`, which doesn't report hangups. Ctrl+D also
+    /// reads as no bytes when raw mode is off, but only a closed terminal stays readable with
+    /// nothing to read.
+    fn is_closed(&self) -> io::Result<bool> {
+        let mut fds = [pollfd {
+            fd: self.tty.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        }];
+        poll(&mut fds, Some(Duration::ZERO)).map_err(io::Error::other)?;
+        Ok(fds[0].revents != 0 && !has_unread_input(&self.tty))
     }
 }
 
@@ -138,9 +162,19 @@ impl EventSource for UnixInternalEventSource {
                 }
                 Ok(_) => (),
             };
-            if fds[0].revents & POLLIN != 0 {
+            let hung_up = fds[0].revents & (POLLHUP | POLLERR) != 0;
+            if hung_up || fds[0].revents & POLLIN != 0 {
                 // Read once, then poll again. The tty can block, so a second read could hang.
-                let read_count = read_complete(&self.tty, &mut self.tty_buffer)?;
+                let read_count = match self.tty.read(&mut self.tty_buffer) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => 0,
+                    Ok(0) if hung_up || (cfg!(target_os = "macos") && self.is_closed()?) => {
+                        return Err(input_closed_error());
+                    }
+                    // Linux can return EIO instead of end of file.
+                    Err(_) if hung_up => return Err(input_closed_error()),
+                    result => result?,
+                };
                 self.parser.advance(
                     &self.tty_buffer[..read_count],
                     read_count == TTY_BUFFER_SIZE,
