@@ -148,10 +148,18 @@ impl InternalEventReader {
 mod tests {
     use std::io;
     use std::{collections::VecDeque, time::Duration};
+    #[cfg(unix)]
+    use std::{io::Write, os::unix::net::UnixStream};
 
     #[cfg(unix)]
-    use super::super::filter::CursorPositionFilter;
+    use super::super::{
+        KeyCode,
+        filter::{CursorPositionFilter, EventFilter},
+        source::unix::UnixInternalEventSource,
+    };
     use super::{super::Event, EventSource, Filter, InternalEvent, InternalEventReader};
+    #[cfg(unix)]
+    use crate::terminal::sys::file_descriptor::FileDesc;
 
     #[derive(Debug, Clone)]
     pub(crate) struct InternalEventFilter;
@@ -485,5 +493,34 @@ mod tests {
         fn waker(&self) -> super::super::sys::Waker {
             unimplemented!();
         }
+    }
+
+    /// The way an app drains its input: poll, read one event, and poll again until nothing is left.
+    #[cfg(unix)]
+    #[test]
+    fn zero_timeout_polls_drain_waiting_input() -> io::Result<()> {
+        let (input, mut terminal) = UnixStream::pair()?;
+        let source = UnixInternalEventSource::from_file_descriptor(FileDesc::Owned(input.into()))?;
+        let mut reader = InternalEventReader {
+            events: VecDeque::new(),
+            source: Some(Box::new(source)),
+            skipped_events: Vec::new(),
+        };
+        let a = InternalEvent::Event(Event::Key(KeyCode::Char('a').into()));
+        let b = InternalEvent::Event(Event::Key(KeyCode::Char('b').into()));
+
+        terminal.write_all(b"ab")?;
+
+        // Polling twice doesn't use up the event.
+        assert!(reader.poll(Some(Duration::ZERO), &EventFilter)?);
+        assert!(reader.poll(Some(Duration::ZERO), &EventFilter)?);
+        assert_eq!(reader.read(&EventFilter)?, a);
+
+        // `b` was read from the terminal together with `a`.
+        assert!(reader.poll(Some(Duration::ZERO), &EventFilter)?);
+        assert_eq!(reader.read(&EventFilter)?, b);
+
+        assert!(!reader.poll(Some(Duration::ZERO), &EventFilter)?);
+        Ok(())
     }
 }
