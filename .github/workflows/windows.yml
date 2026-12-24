@@ -1,0 +1,28 @@
+name: Windows check
+
+on:
+  push:
+    branches:
+      - "ci-windows/**"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.args }}
+    runs-on: windows-2022
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        args: ["--all-features", "--no-default-features", ""]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: cargo clippy --locked --all-targets ${{ matrix.args }} -- -D warnings
+        if: ${{ !cancelled() }}
+      - run: cargo test --locked --all-targets ${{ matrix.args }} -- --test-threads 1
+        if: ${{ !cancelled() }}
