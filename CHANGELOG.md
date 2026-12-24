@@ -110,6 +110,13 @@
 - Fix `cursor::position` on Windows returning the row in the scrollback buffer instead of the row in
   the window. This happened when the window was scrolled down but the cursor was still within the
   first window height of the buffer (#1123).
+- `DisableMouseCapture` on Windows no longer returns an error when mouse capture isn't enabled, so
+  cleanup code can always run it. Capturing again later also restores the console mode from just
+  before that capture, not from the first one (#1212).
+- `EnableMouseCapture` and `DisableMouseCapture` on Windows now change only the console flags for the
+  mouse. Turning raw mode off before mouse capture used to leave the console in raw mode after the
+  app exited. Capturing without raw mode also used to turn off line input and Ctrl+C handling. Call
+  `enable_raw_mode` if you relied on that (#1030, #1212).
 - Fix `Colors::from(Colored::UnderlineColor(_))` setting the background
   color. `Colors` has no underline field, so the color is now dropped
   instead of being applied to the background.
