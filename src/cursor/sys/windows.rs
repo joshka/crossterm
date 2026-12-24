@@ -16,32 +16,22 @@ use winapi::{
 /// times or-ed with the cursor's y position, where both are `i16`s.
 static SAVED_CURSOR_POS: AtomicU64 = AtomicU64::new(u64::MAX);
 
-// The 'y' position of the cursor is not relative to the window but absolute to screen buffer.
-// We can calculate the relative cursor position by subtracting the top position of the terminal
-// window from the y position. This results in an 1-based coord zo subtract 1 to make cursor
-// position 0-based.
-pub fn parse_relative_y(y: i16) -> std::io::Result<i16> {
-    let window = ScreenBuffer::current()?.info()?;
-
-    let window_size = window.terminal_window();
-    let screen_size = window.terminal_size();
-
-    if y <= screen_size.height {
-        Ok(y)
-    } else {
-        Ok(y - window_size.top)
-    }
+/// Converts a screen buffer row to a row in the visible window.
+///
+/// A cursor scrolled off the top of the window is reported on the first row.
+#[cfg(any(feature = "events", test))]
+fn window_row(buffer_row: i16, window_top: i16) -> i16 {
+    (buffer_row - window_top).max(0)
 }
 
 /// Returns the cursor position (column, row).
 ///
 /// The top left cell is represented `0,0`.
+#[cfg(any(feature = "events", test))]
 pub fn position() -> io::Result<(u16, u16)> {
-    let cursor = ScreenBufferCursor::output()?;
-    let mut position = cursor.position()?;
-    //    if position.y != 0 {
-    position.y = parse_relative_y(position.y)?;
-    //    }
+    let mut position = ScreenBufferCursor::output()?.position()?;
+    let window = ScreenBuffer::current()?.info()?.terminal_window();
+    position.y = window_row(position.y, window.top);
     Ok(position.into())
 }
 
@@ -67,54 +57,62 @@ pub(crate) fn move_to(column: u16, row: u16) -> std::io::Result<()> {
 }
 
 pub(crate) fn move_up(count: u16) -> std::io::Result<()> {
-    let (column, row) = position()?;
+    let (column, row) = buffer_position()?;
     move_to(column, row.saturating_sub(count))?;
     Ok(())
 }
 
 pub(crate) fn move_right(count: u16) -> std::io::Result<()> {
-    let (column, row) = position()?;
+    let (column, row) = buffer_position()?;
     let (last_column, _) = last_cell()?;
     move_to(column.saturating_add(count).min(last_column), row)?;
     Ok(())
 }
 
 pub(crate) fn move_down(count: u16) -> std::io::Result<()> {
-    let (column, row) = position()?;
+    let (column, row) = buffer_position()?;
     let (_, last_row) = last_cell()?;
     move_to(column, row.saturating_add(count).min(last_row))?;
     Ok(())
 }
 
 pub(crate) fn move_left(count: u16) -> std::io::Result<()> {
-    let (column, row) = position()?;
+    let (column, row) = buffer_position()?;
     move_to(column.saturating_sub(count), row)?;
     Ok(())
 }
 
 pub(crate) fn move_to_column(new_column: u16) -> std::io::Result<()> {
-    let (_, row) = position()?;
+    let (_, row) = buffer_position()?;
     move_to(new_column, row)?;
     Ok(())
 }
 
 pub(crate) fn move_to_row(new_row: u16) -> std::io::Result<()> {
-    let (col, _) = position()?;
+    let (col, _) = buffer_position()?;
     move_to(col, new_row)?;
     Ok(())
 }
 
 pub(crate) fn move_to_next_line(count: u16) -> std::io::Result<()> {
-    let (_, row) = position()?;
+    let (_, row) = buffer_position()?;
     let (_, last_row) = last_cell()?;
     move_to(0, row.saturating_add(count).min(last_row))?;
     Ok(())
 }
 
 pub(crate) fn move_to_previous_line(count: u16) -> std::io::Result<()> {
-    let (_, row) = position()?;
+    let (_, row) = buffer_position()?;
     move_to(0, row.saturating_sub(count))?;
     Ok(())
+}
+
+/// Returns the cursor position in the screen buffer (column, row).
+///
+/// Relative moves start here rather than at [`position`], which is relative to the window, because
+/// `SetConsoleCursorPosition` takes screen buffer coordinates.
+fn buffer_position() -> std::io::Result<(u16, u16)> {
+    Ok(ScreenBufferCursor::output()?.position()?.into())
 }
 
 /// Returns the last addressable cell of the screen buffer (column, row).
@@ -234,11 +232,53 @@ mod tests {
     #[cfg(feature = "events")]
     use super::position_to;
     use super::{
-        move_down, move_left, move_right, move_to, move_to_column, move_to_next_line,
-        move_to_previous_line, move_to_row, move_up, position, restore_position, save_position,
+        buffer_position, move_down, move_left, move_right, move_to, move_to_column,
+        move_to_next_line, move_to_previous_line, move_to_row, move_up, position, restore_position,
+        save_position, window_row,
     };
-    use crate::terminal::sys::temp_screen_buffer;
+    use crate::terminal::sys::{scroll_down, temp_screen_buffer};
     use serial_test::serial;
+
+    #[test]
+    fn window_row_is_relative_to_the_window_top() {
+        assert_eq!(window_row(13, 10), 3);
+        assert_eq!(window_row(10, 10), 0);
+    }
+
+    #[test]
+    fn window_row_clamps_a_cursor_above_the_window() {
+        assert_eq!(window_row(9, 10), 0);
+    }
+
+    #[test]
+    #[serial]
+    fn position_is_relative_to_a_scrolled_window() {
+        let screen = temp_screen_buffer().unwrap();
+        let size = screen.info().unwrap().buffer_size();
+        screen.set_size(size.width, size.height + 20).unwrap();
+        scroll_down(10).unwrap();
+
+        move_to(5, 13).unwrap();
+
+        assert_eq!(position().unwrap(), (5, 3));
+    }
+
+    #[test]
+    #[serial]
+    fn relative_moves_work_in_a_scrolled_window() {
+        let screen = temp_screen_buffer().unwrap();
+        let size = screen.info().unwrap().buffer_size();
+        screen.set_size(size.width, size.height + 20).unwrap();
+        scroll_down(10).unwrap();
+
+        move_to(5, 13).unwrap();
+        move_up(1).unwrap();
+        assert_eq!(buffer_position().unwrap(), (5, 12));
+        move_down(2).unwrap();
+        assert_eq!(buffer_position().unwrap(), (5, 14));
+        move_to_column(7).unwrap();
+        assert_eq!(buffer_position().unwrap(), (7, 14));
+    }
 
     #[test]
     #[serial]

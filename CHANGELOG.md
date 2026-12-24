@@ -78,6 +78,9 @@
   cursor path when the requested count went past the edge (panic in debug, wrap
   in release). `MoveUp`, `MoveLeft`, `MoveToPreviousLine`, `MoveRight`,
   `MoveDown`, and `MoveToNextLine` now clamp at the screen buffer edge.
+- Fix `cursor::position` on Windows returning the row in the scrollback buffer instead of the row in
+  the window. This happened when the window was scrolled down but the cursor was still within the
+  first window height of the buffer (#1123).
 - Fix `Colors::from(Colored::UnderlineColor(_))` setting the background
   color. `Colors` has no underline field, so the color is now dropped
   instead of being applied to the background.
