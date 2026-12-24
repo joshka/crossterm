@@ -10,13 +10,28 @@ pub(crate) use self::tty::UnixInternalEventSource;
 #[cfg(not(feature = "use-dev-tty"))]
 pub(crate) use self::mio::UnixInternalEventSource;
 
-use std::io;
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
+use crate::event::{sys::unix::parser::Parser, timeout::PollTimeout};
 use crate::terminal::sys::file_descriptor::FileDesc;
 
 /// Whether `fd` has input that can be read without blocking.
 fn has_unread_input(fd: &FileDesc<'_>) -> bool {
     rustix::io::ioctl_fionread(fd).is_ok_and(|bytes| bytes > 0)
+}
+
+/// How long to wait for input: until time is up, or until an unfinished sequence is given up on.
+fn next_wait(timeout: &PollTimeout, parser: &Parser) -> Option<Duration> {
+    let release = parser
+        .deadline()
+        .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+    match (timeout.leftover(), release) {
+        (Some(timeout), Some(release)) => Some(timeout.min(release)),
+        (timeout, release) => timeout.or(release),
+    }
 }
 
 /// The error for a terminal that has gone away, for example because its window was closed.
@@ -32,12 +47,11 @@ mod tests {
     use std::{
         io::{self, Write},
         os::unix::net::UnixStream,
-        time::{Duration, Instant},
     };
 
     use super::*;
     use crate::{
-        event::{Event, KeyCode, internal::InternalEvent, source::EventSource},
+        event::{Event, KeyCode, KeyEvent, internal::InternalEvent, source::EventSource},
         terminal::sys::file_descriptor::FileDesc,
     };
 
@@ -120,6 +134,21 @@ mod tests {
         terminal.write_all(b"A")?;
         let event = source.try_read(Some(Duration::ZERO))?;
         let expected = Event::Key(KeyCode::Up.into());
+        assert_eq!(event, Some(InternalEvent::Event(expected)));
+        Ok(())
+    }
+
+    /// Nothing else arrives, so the read must stop waiting by itself.
+    #[test]
+    fn blocked_read_gives_up_on_an_unfinished_sequence() -> io::Result<()> {
+        let (input, mut terminal) = UnixStream::pair()?;
+        let mut source =
+            UnixInternalEventSource::from_file_descriptor(FileDesc::Owned(input.into()))?;
+
+        terminal.write_all(b"\x1b]")?;
+        let event = source.try_read(Some(Duration::from_secs(10)))?;
+
+        let expected = Event::Key(KeyEvent::alt(']'));
         assert_eq!(event, Some(InternalEvent::Event(expected)));
         Ok(())
     }

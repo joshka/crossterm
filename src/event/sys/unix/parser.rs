@@ -1,8 +1,26 @@
 //! Incremental input parser shared by the Unix event sources.
+//!
+//! The [`Framer`] finds where each escape sequence ends, [`parse_event`] turns it into an event, and
+//! a sequence that has no event becomes an [`Event::Unknown`].
+//!
+//! Bytes can't tell a reply that is still arriving from a key such as Alt+], which sends the same
+//! two bytes as the start of an OSC. So an unfinished sequence is held for a while. After that it
+//! is keys, unless it already looks like a reply: the contents of a reply never become keys, because
+//! another program may have chosen them.
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
-use crate::event::{internal::InternalEvent, sys::unix::parse::parse_event};
+use crate::event::{
+    EscapeSequence, Event, KeyCode, KeyModifiers, SequenceKind,
+    internal::InternalEvent,
+    sys::unix::{
+        frame::{Framer, Kind, Step},
+        parse::parse_event,
+    },
+};
 
 const INITIAL_BUFFER_CAPACITY: usize = 256;
 
@@ -10,14 +28,28 @@ const INITIAL_BUFFER_CAPACITY: usize = 256;
 /// of the paste, and it would otherwise stay that large for the rest of the process.
 const MAX_RETAINED_BUFFER_CAPACITY: usize = 64 * 1024;
 
-// Following `Parser` structure exists for two reasons:
-//
-//  * mimic anes Parser interface
-//  * move the advancing, parsing, ... stuff out of the `try_read` method
-//
+/// How long after its last byte an unfinished sequence that may be keys is held. A terminal writes a
+/// sequence in one go, so a gap this long means that someone is typing. Vim waits as long.
+const KEY_DELAY: Duration = Duration::from_millis(100);
+
+/// How long after its last byte an unfinished reply is held. A slow connection can split one.
+const REPLY_DELAY: Duration = Duration::from_secs(1);
+
+/// The most bytes kept of a CSI or SS3 sequence. The rest is read and dropped.
+const MAX_CONTROL_LEN: usize = 4 * 1024;
+
+/// The most bytes kept of a string, such as a clipboard reply. The rest is read and dropped.
+const MAX_STRING_LEN: usize = 1024 * 1024;
+
 #[derive(Debug)]
 pub(crate) struct Parser {
+    /// The bytes of the event in progress, up to the limit for its kind.
     buffer: Vec<u8>,
+    framer: Framer,
+    /// Whether the buffer holds an escape sequence that the framer is still reading.
+    framing: bool,
+    /// When the last byte arrived.
+    last_input: Instant,
     /// Parsed events, and others that must keep their place among them, such as a resize.
     pub(crate) internal_events: VecDeque<InternalEvent>,
 }
@@ -25,51 +57,249 @@ pub(crate) struct Parser {
 impl Default for Parser {
     fn default() -> Self {
         Parser {
-            // This buffer is used for -> 1 <- ANSI escape sequence. Are we
-            // aware of any ANSI escape sequence that is bigger? Can we make
-            // it smaller?
-            //
-            // Probably not worth spending more time on this as "there's a plan"
-            // to use the anes crate parser.
             buffer: Vec::with_capacity(INITIAL_BUFFER_CAPACITY),
-            // TTY_BUFFER_SIZE is 1_024 bytes. How many ANSI escape sequences can
-            // fit? What is an average sequence length? Let's guess here
-            // and say that the average ANSI escape sequence length is 8 bytes. Thus
-            // the buffer size should be 1024/8=128 to avoid additional allocations
-            // when processing large amounts of data.
-            //
-            // There's no need to make it bigger, because when you look at the `try_read`
-            // method implementation, all events are consumed before the next TTY_BUFFER
-            // is processed -> events pushed.
+            framer: Framer::default(),
+            framing: false,
+            last_input: Instant::now(),
+            // One read is 1024 bytes, and a sequence is about 8 bytes long.
             internal_events: VecDeque::with_capacity(128),
         }
     }
 }
 
 impl Parser {
+    /// Parses the bytes of one read. `more` is whether the terminal has more input waiting.
     pub(crate) fn advance(&mut self, buffer: &[u8], more: bool) {
-        for (idx, byte) in buffer.iter().enumerate() {
-            let more = idx + 1 < buffer.len() || more;
+        self.advance_at(buffer, more, Instant::now());
+    }
 
-            self.buffer.push(*byte);
-
-            match parse_event(&self.buffer, more) {
-                Ok(Some(ie)) => {
-                    self.internal_events.push_back(ie);
-                    self.clear_buffer();
-                }
-                Ok(None) => {
-                    // Event can't be parsed, because we don't have enough bytes for
-                    // the current sequence. Keep the buffer and process next bytes.
-                }
-                Err(_) => {
-                    // Event can't be parsed (not enough parameters, parameter is not a number,
-                    // ...). Clear the buffer and continue with another
-                    // sequence.
-                    self.clear_buffer();
-                }
+    fn advance_at(&mut self, buffer: &[u8], more: bool, now: Instant) {
+        if buffer.is_empty() {
+            return;
+        }
+        let typed = now.saturating_duration_since(self.last_input) >= KEY_DELAY;
+        self.last_input = now;
+        if let [byte @ (0x03 | 0x1A | 0x1C)] = *buffer {
+            // Ctrl+C, Ctrl+Z or Ctrl+\. Let people quit while a reply is unfinished.
+            if typed && !more && self.framing && self.is_reply() {
+                self.parse_plain(&[byte], false);
+                return;
             }
         }
+        self.push_all(buffer, more);
+    }
+
+    /// When the sequence in progress has waited long enough to call [`Parser::release_expired`].
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        if !self.framing {
+            return None;
+        }
+        #[cfg(feature = "bracketed-paste")]
+        if self.framer.kind() == Some(Kind::BracketedPaste) {
+            return None;
+        }
+        let delay = if self.may_be_keys() {
+            KEY_DELAY
+        } else {
+            REPLY_DELAY
+        };
+        Some(self.last_input + delay)
+    }
+
+    /// Gives up on a sequence whose end hasn't arrived in time.
+    ///
+    /// Only call this when the terminal has no input waiting. The end may be there already if the
+    /// app was busy.
+    pub(crate) fn release_expired(&mut self) {
+        self.release_expired_at(Instant::now());
+    }
+
+    fn release_expired_at(&mut self, now: Instant) {
+        // Releasing a sequence as keys can start another one.
+        while self.deadline().is_some_and(|deadline| now >= deadline) {
+            self.release();
+        }
+    }
+
+    fn push_all(&mut self, bytes: &[u8], more: bool) {
+        for (index, &byte) in bytes.iter().enumerate() {
+            self.push(byte, more || index + 1 < bytes.len());
+        }
+    }
+
+    fn push(&mut self, byte: u8, more: bool) {
+        if self.buffer.is_empty() && byte == 0x1B {
+            self.framer.reset();
+            self.framing = true;
+        }
+        if !self.framing {
+            self.buffer.push(byte);
+            self.parse_buffer(more);
+            return;
+        }
+
+        let step = self.framer.push(byte);
+        match step {
+            Step::Pending => {
+                self.keep(byte);
+                if self.buffer == [0x1B] && !more {
+                    self.release();
+                }
+            }
+            Step::Complete(kind) => {
+                self.keep(byte);
+                self.framing = false;
+                self.complete(kind);
+            }
+            Step::NotASequence => {
+                self.framing = false;
+                self.buffer.push(byte);
+                self.parse_buffer(more);
+            }
+            Step::Aborted { replay: 2 } if self.is_reply() => {
+                // An `ESC` in the contents of a reply. What follows it must not become keys.
+                self.keep(byte);
+                if let Some(kind) = self.framer.kind() {
+                    self.framer.resume_string(kind, byte);
+                }
+            }
+            Step::Aborted { replay } => {
+                // The first of two replayed bytes is an `ESC` that is already in the buffer.
+                if replay == 2 && self.buffer.len() + 1 == self.framer.len() {
+                    self.buffer.pop();
+                }
+                self.release();
+                if replay == 2 {
+                    self.push(0x1B, true);
+                }
+                self.push(byte, more);
+            }
+        }
+    }
+
+    /// Adds a byte to the sequence, unless it is too long already.
+    fn keep(&mut self, byte: u8) {
+        let limit = match self.framer.kind() {
+            #[cfg(feature = "bracketed-paste")]
+            Some(Kind::BracketedPaste) => usize::MAX,
+            Some(kind) if kind.is_string() => MAX_STRING_LEN,
+            _ => MAX_CONTROL_LEN,
+        };
+        if self.buffer.len() < limit {
+            self.buffer.push(byte);
+        }
+    }
+
+    fn is_truncated(&self) -> bool {
+        self.framer.len() > self.buffer.len()
+    }
+
+    /// Parses a character or a key, once all of its bytes are there.
+    fn parse_buffer(&mut self, more: bool) {
+        match parse_event(&self.buffer, more) {
+            Ok(Some(event)) => {
+                self.internal_events.push_back(event);
+                self.clear_buffer();
+            }
+            Ok(None) => {}
+            Err(_) => self.clear_buffer(),
+        }
+    }
+
+    fn parse_plain(&mut self, bytes: &[u8], more: bool) {
+        if let Ok(Some(event)) = parse_event(bytes, more) {
+            self.internal_events.push_back(event);
+        }
+    }
+
+    /// Turns a finished sequence into an event.
+    fn complete(&mut self, kind: Kind) {
+        if !kind.is_string() && !self.is_truncated() {
+            if let Ok(Some(event)) = parse_event(&self.buffer, false) {
+                self.internal_events.push_back(event);
+                self.clear_buffer();
+                return;
+            }
+        }
+        self.push_unknown(kind, self.is_truncated());
+    }
+
+    /// Ends a sequence that can't be finished: reports it as keys, or as a truncated sequence.
+    fn release(&mut self) {
+        self.framing = false;
+        if self.buffer == [0x1B] {
+            self.clear_buffer();
+            let esc = Event::Key(KeyCode::Esc.into());
+            self.internal_events.push_back(InternalEvent::Event(esc));
+            return;
+        }
+        if let Some(kind) = self.framer.kind() {
+            if !self.may_be_keys() && !self.has_reply_prefix() {
+                self.push_unknown(kind, true);
+                return;
+            }
+        }
+
+        let bytes = std::mem::take(&mut self.buffer);
+        if let Ok(Some(InternalEvent::Event(Event::Key(mut key)))) =
+            parse_event(&bytes[1..2], false)
+        {
+            key.modifiers |= KeyModifiers::ALT;
+            let key = InternalEvent::Event(Event::Key(key));
+            self.internal_events.push_back(key);
+        }
+        self.push_all(&bytes[2..], false);
+    }
+
+    fn push_unknown(&mut self, kind: Kind, truncated: bool) {
+        let kind = match kind {
+            Kind::Csi | Kind::X10Mouse | Kind::LinuxFunctionKey => SequenceKind::Csi,
+            #[cfg(feature = "bracketed-paste")]
+            Kind::BracketedPaste => SequenceKind::Csi,
+            Kind::Ss3 => SequenceKind::Ss3,
+            Kind::Osc => SequenceKind::Osc,
+            Kind::Dcs => SequenceKind::Dcs,
+            Kind::Apc => SequenceKind::Apc,
+            Kind::Pm => SequenceKind::Pm,
+            Kind::Sos => SequenceKind::Sos,
+        };
+        let sequence = EscapeSequence::new(kind, self.buffer.clone(), truncated);
+        self.internal_events
+            .push_back(InternalEvent::Event(Event::Unknown(sequence)));
+        self.clear_buffer();
+    }
+
+    /// Whether the unfinished sequence is more likely to be a key with Alt, and any typed after it.
+    fn may_be_keys(&self) -> bool {
+        let is_string = self.framer.kind().is_some_and(Kind::is_string);
+        self.buffer.len() <= 2 || (is_string && !self.is_reply() && !self.has_reply_prefix())
+    }
+
+    /// Whether the unfinished sequence is a string that starts the way replies do.
+    fn is_reply(&self) -> bool {
+        let contents = self.buffer.get(2..).unwrap_or_default();
+        let after_number = contents.iter().find(|byte| !byte.is_ascii_digit());
+        let has_number = contents.first().is_some_and(u8::is_ascii_digit);
+        match self.framer.kind() {
+            // `ESC ] number ;`, or the icon and title reports `ESC ] L` and `ESC ] l`.
+            Some(Kind::Osc) if has_number => after_number == Some(&b';'),
+            Some(Kind::Osc) => matches!(contents.first(), Some(b'L' | b'l' | b'I')),
+            // `ESC P 1 $ r`, `ESC P 1 + r`, `ESC P > |` and `ESC P ! |`.
+            Some(Kind::Dcs) if has_number => {
+                after_number.is_some_and(|byte| b";$+!|".contains(byte))
+            }
+            Some(Kind::Dcs) => matches!(contents.first(), Some(b'>' | b'!')),
+            Some(Kind::Apc) => contents.first() == Some(&b'G'),
+            _ => false,
+        }
+    }
+
+    /// Whether the unfinished sequence is a string of digits, which is how most replies start. It
+    /// holds nothing another program chose, so it is safe to report as keys.
+    fn has_reply_prefix(&self) -> bool {
+        matches!(self.framer.kind(), Some(Kind::Osc | Kind::Dcs))
+            && self.buffer.len() > 2
+            && self.buffer[2..].iter().all(u8::is_ascii_digit)
     }
 
     fn clear_buffer(&mut self) {
@@ -90,11 +320,10 @@ impl Iterator for Parser {
 
 #[cfg(test)]
 mod tests {
-    use super::Parser;
-    use crate::event::{
-        Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-        internal::InternalEvent,
-    };
+    use rstest::rstest;
+
+    use super::*;
+    use crate::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 
     /// Input in the shapes a terminal sends it, each with the event it decodes to.
     fn corpus() -> Vec<(&'static [u8], Option<InternalEvent>)> {
@@ -131,8 +360,18 @@ mod tests {
             ),
             (b"\x1B[I", Some(InternalEvent::Event(Event::FocusGained))),
             (b"\x1B[12;40R", Some(InternalEvent::CursorPosition(39, 11))),
-            // Malformed: dropped, without swallowing what follows.
-            (b"\x1B[1;x", None),
+            (
+                b"\x1B[1;x",
+                Some(unknown(SequenceKind::Csi, b"\x1B[1;x", false)),
+            ),
+            (
+                b"\x1B]11;rgb:0/0/0\x1B\\",
+                Some(unknown(
+                    SequenceKind::Osc,
+                    b"\x1B]11;rgb:0/0/0\x1B\\",
+                    false,
+                )),
+            ),
         ];
         #[cfg(feature = "bracketed-paste")]
         corpus.push((
@@ -141,6 +380,17 @@ mod tests {
         ));
         corpus.push((b"z", key(KeyCode::Char('z'), KeyModifiers::NONE)));
         corpus
+    }
+
+    fn unknown(kind: SequenceKind, bytes: &[u8], truncated: bool) -> InternalEvent {
+        let sequence = EscapeSequence::new(kind, bytes.to_vec(), truncated);
+        InternalEvent::Event(Event::Unknown(sequence))
+    }
+
+    fn keys(keys: &[KeyEvent]) -> Vec<InternalEvent> {
+        keys.iter()
+            .map(|key| InternalEvent::Event(Event::Key(*key)))
+            .collect()
     }
 
     /// Parses `input` as separate reads, cut at `cuts`, with nothing more pending after each.
@@ -205,5 +455,128 @@ mod tests {
             Some(InternalEvent::Event(Event::Paste(text))) if text.len() == 1024 * 1024
         ));
         assert!(parser.buffer.capacity() <= super::MAX_RETAINED_BUFFER_CAPACITY);
+    }
+
+    #[rstest]
+    #[case(b"\x1B]hi", &[KeyEvent::alt(']'), 'h'.into(), 'i'.into()])]
+    #[case(b"\x1B_hi", &[KeyEvent::alt('_'), 'h'.into(), 'i'.into()])]
+    #[case(b"\x1BPhi", &[KeyEvent::alt('P'), 'h'.into(), 'i'.into()])]
+    #[case(b"\x1BXhi", &[KeyEvent::alt('X'), 'h'.into(), 'i'.into()])]
+    #[case(b"\x1B^hi", &[KeyEvent::alt('^'), 'h'.into(), 'i'.into()])]
+    #[case(b"\x1B[", &[KeyEvent::alt('[')])]
+    #[case(b"\x1BO", &[KeyEvent::alt('O')])]
+    #[case(b"\x1B]\x03", &[KeyEvent::alt(']'), KeyEvent::ctrl('c')])]
+    #[case(b"\x1B]\x1B]", &[KeyEvent::alt(']'), KeyEvent::alt(']')])]
+    #[case(b"\x1B]h\x1B", &[KeyEvent::alt(']'), 'h'.into(), KeyCode::Esc.into()])]
+    fn unfinished_sequence_that_is_not_a_reply_becomes_keys(
+        #[case] input: &[u8],
+        #[case] expected: &[KeyEvent],
+    ) {
+        let mut parser = Parser::default();
+        let start = Instant::now();
+
+        parser.advance_at(input, false, start);
+        parser.release_expired_at(start + KEY_DELAY);
+
+        assert_eq!(parser.collect::<Vec<_>>(), keys(expected));
+    }
+
+    /// Alt+] and then a digit could be the start of a reply, so it takes longer.
+    #[test]
+    fn unfinished_number_becomes_keys_later() {
+        let mut parser = Parser::default();
+        let start = Instant::now();
+
+        parser.advance_at(b"\x1B]1", false, start);
+        parser.release_expired_at(start + KEY_DELAY);
+        assert_eq!(parser.next(), None);
+
+        parser.release_expired_at(start + REPLY_DELAY);
+        let expected = keys(&[KeyEvent::alt(']'), '1'.into()]);
+        assert_eq!(parser.collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn typing_after_alt_bracket_is_not_swallowed() {
+        let mut parser = Parser::default();
+        let start = Instant::now();
+
+        parser.advance_at(b"\x1B]", false, start);
+        parser.release_expired_at(start + KEY_DELAY);
+        parser.advance_at(b"1", false, start + KEY_DELAY);
+        parser.advance_at(b"\x03", false, start + KEY_DELAY);
+
+        let expected = keys(&[KeyEvent::alt(']'), '1'.into(), KeyEvent::ctrl('c')]);
+        assert_eq!(parser.collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn ctrl_c_gets_past_an_unfinished_reply() {
+        let mut parser = Parser::default();
+        let start = Instant::now();
+
+        parser.advance_at(b"\x1B]52;c;aGk", false, start);
+        parser.advance_at(b"\x03", false, start + KEY_DELAY);
+
+        assert_eq!(parser.next(), keys(&[KeyEvent::ctrl('c')]).pop());
+        parser.advance_at(b"=\x07", false, start + KEY_DELAY);
+        let reply = unknown(SequenceKind::Osc, b"\x1B]52;c;aGk=\x07", false);
+        assert_eq!(parser.next(), Some(reply));
+    }
+
+    /// The contents of a reply can be chosen by another program, such as the one that set the title.
+    #[rstest]
+    #[case(SequenceKind::Osc, b"\x1B]lrm -rf\r\x1B[A\x1BOP\x03\x18\x1A\x1B\x1B")]
+    #[case(SequenceKind::Osc, b"\x1B]52;c;rm -rf\r\x1B[A\x1B]\x1Ba")]
+    #[case(SequenceKind::Dcs, b"\x1BP1$rrm -rf\r\x1B[200~x\x1B[201~")]
+    #[case(SequenceKind::Dcs, b"\x1BP>|rm -rf\r\x1B[97u")]
+    #[case(SequenceKind::Apc, b"\x1B_Grm -rf\r\x1B[A")]
+    fn contents_of_a_reply_never_become_keys(#[case] kind: SequenceKind, #[case] input: &[u8]) {
+        let mut parser = Parser::default();
+        let start = Instant::now();
+
+        parser.advance_at(input, false, start);
+        parser.release_expired_at(start + REPLY_DELAY);
+        assert_eq!(parser.next(), Some(unknown(kind, input, true)));
+        assert_eq!(parser.next(), None);
+
+        let finished = [input, b"\x1B\\"].concat();
+        parser.advance_at(&finished, false, start);
+        // `ESC ESC \` still ends the string.
+        assert_eq!(parser.next(), Some(unknown(kind, &finished, false)));
+        assert_eq!(parser.next(), None);
+    }
+
+    #[test]
+    fn long_sequences_are_cut_to_the_limit() {
+        let mut parser = Parser::default();
+
+        parser.advance(b"\x1B]52;c;", true);
+        for _ in 0..3 * 1024 {
+            parser.advance(&[b'x'; 1024], true);
+        }
+        assert!(parser.buffer.capacity() <= 2 * MAX_STRING_LEN);
+        parser.advance(b"\x07a", false);
+
+        let Some(InternalEvent::Event(Event::Unknown(sequence))) = parser.next() else {
+            panic!("expected a sequence");
+        };
+        assert!(sequence.is_truncated());
+        assert_eq!(sequence.as_bytes().len(), MAX_STRING_LEN);
+        assert_eq!(parser.next(), keys(&['a'.into()]).pop());
+    }
+
+    #[test]
+    fn unfinished_control_sequence_is_not_typed() {
+        let mut parser = Parser::default();
+        let start = Instant::now();
+
+        parser.advance_at(b"\x1B[?62;4", false, start);
+        parser.release_expired_at(start + KEY_DELAY);
+        assert_eq!(parser.next(), None);
+        parser.release_expired_at(start + REPLY_DELAY);
+
+        let expected = unknown(SequenceKind::Csi, b"\x1B[?62;4", true);
+        assert_eq!(parser.next(), Some(expected));
     }
 }

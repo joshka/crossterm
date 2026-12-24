@@ -10,7 +10,7 @@ use crate::event::{
     internal::InternalEvent,
     source::{
         EventSource,
-        unix::{has_unread_input, input_closed_error},
+        unix::{has_unread_input, input_closed_error, next_wait},
     },
     sys::unix::parser::Parser,
     timeout::PollTimeout,
@@ -87,9 +87,9 @@ impl UnixInternalEventSource {
             // Stay ready, so that later calls fail too. Mio reports the hangup only once.
             Ok(0) | Err(_) if self.tty_closed => return Err(input_closed_error()),
             Ok(read_count) => {
-                let more = read_count == TTY_BUFFER_SIZE;
+                let more = has_unread_input(&self.tty_fd);
                 self.parser.advance(&self.tty_buffer[..read_count], more);
-                self.tty_ready = self.tty_closed || has_unread_input(&self.tty_fd);
+                self.tty_ready = self.tty_closed || more;
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.tty_ready = false,
             Err(e) => {
@@ -114,7 +114,7 @@ impl EventSource for UnixInternalEventSource {
             let wait = if self.tty_ready {
                 Some(Duration::ZERO)
             } else {
-                timeout.leftover()
+                next_wait(&timeout, &self.parser)
             };
             if let Err(e) = self.poll.poll(&mut self.events, wait) {
                 // Mio will throw an interrupted error in case of cursor position retrieval. We need
@@ -155,6 +155,8 @@ impl EventSource for UnixInternalEventSource {
             }
             if self.tty_ready {
                 self.read_tty()?;
+            } else {
+                self.parser.release_expired();
             }
 
             // Events that arrived with the wake stay in the parser for the next call.
