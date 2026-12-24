@@ -74,6 +74,7 @@
   protocols that crossterm doesn't know. Such sequences used to be dropped, or read as typed text.
 - Add the `query` module to ask the terminal questions, on Unix. An app describes a question by
   implementing `query::Query`, and `QueryBatch` sends several with one timeout.
+- Add `query::TerminalVersion` to ask for the name and version of the terminal (XTVERSION).
 
 ## Changed ⚙️
 
