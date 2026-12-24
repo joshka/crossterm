@@ -69,6 +69,9 @@
   regardless of the active keyboard layout (#968). Set only when
   `KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS` is enabled. The field takes no part in
   `PartialEq`, `Ord` or `Hash`, so comparisons against manually built events keep working (#1074).
+- Add `Event::Unknown` for escape sequences that crossterm has no event for, on Unix (#834). Apps can
+  now send their own queries and read the replies with `event::read` or `EventStream`, and support
+  protocols that crossterm doesn't know. Such sequences used to be dropped, or read as typed text.
 
 ## Changed ⚙️
 
@@ -98,6 +101,8 @@
 - Fix `cursor::position` and `terminal::supports_keyboard_enhancement` retrying forever on Unix when
   the terminal can't be read (#828, #793).
 - Fix `EventStream` waking the first task that polled it instead of the latest one (#1174).
+- Fix terminal replies on Unix being read as typed text, such as color, clipboard and version replies.
+- Fix Alt+[ and Alt+O on Unix swallowing the next key. They are now reported after 100 ms.
 - Free the memory used by a large paste on Unix once it has been read.
 - Fix dropping an `EventStream` sometimes leaving its thread waiting for input. Until the next key
   press, `EventStream::new` hung and `event::poll` returned `false`.
