@@ -49,6 +49,9 @@ use-dev-tty = ["dep:filedescriptor", "rustix/process"]
 ## Enables interacting with a host clipboard via [`clipboard`]
 osc52 = ["dep:base64"]
 
+## Enables OSC 7501 program status reports via [`program_status`]
+osc7501 = ["dep:base64", "events"]
+
 [dependencies]
 base64 = { version = "0.23", optional = true }
 bitflags = { version = "2.9" }

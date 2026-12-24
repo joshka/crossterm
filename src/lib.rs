@@ -313,6 +313,10 @@ pub mod terminal;
 #[cfg(feature = "osc52")]
 pub mod clipboard;
 
+/// A module for OSC 7501 program status reports.
+#[cfg(feature = "osc7501")]
+pub mod program_status;
+
 #[cfg(windows)]
 /// A module that exposes one function to check if the current terminal supports ANSI sequences.
 pub mod ansi_support;
