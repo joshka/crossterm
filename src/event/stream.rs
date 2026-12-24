@@ -77,7 +77,10 @@ impl Default for EventStream {
         thread::spawn(move || {
             while let Ok(task) = receiver.recv() {
                 loop {
-                    match internal::poll(None, &EventFilter) {
+                    match internal::poll_unless_cancelled(
+                        &task.stream_wake_task_should_shutdown,
+                        &EventFilter,
+                    ) {
                         Ok(true) => break,
                         Ok(false) => {}
                         Err(error) => {
