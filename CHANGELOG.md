@@ -78,6 +78,8 @@
 - Add `query::TerminalVersion` to ask for the name and version of the terminal (XTVERSION).
 - Add `query::CursorPosition`, and `QueryBatch::queue` to run commands between queries. Together they
   measure how wide the terminal draws some text.
+- Add the `program_status` module to tell the terminal whether a program is working, done or waiting
+  for the user (OSC 7501), and to ask whether it supports this. Requires the `osc7501` feature.
 
 ## Changed ⚙️
 
