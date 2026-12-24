@@ -764,6 +764,17 @@ pub(crate) fn parse_csi_sgr_mouse(buffer: &[u8]) -> io::Result<Option<InternalEv
     assert!(buffer.starts_with(b"\x1B[<")); // ESC [ <
 
     if !buffer.ends_with(b"m") && !buffer.ends_with(b"M") {
+        // Any other final byte (0x40..=0x7E) ends the sequence too. Keep waiting after one and
+        // the reader swallows later input, as with unrecognised CSI ? sequences (#1104).
+        //
+        // These final bytes don't end it, because the rest would be read as typed text:
+        // - `N` and `a`: VS Code can send `ESC [ < 0 ; NaN ; NaN m` when a click opens a link
+        //   (https://github.com/microsoft/vscode/issues/328696).
+        // - `[`: a report that was cut short, followed by another escape sequence.
+        let last_byte = buffer[buffer.len() - 1];
+        if matches!(last_byte, 0x40..=0x7E) && !matches!(last_byte, b'N' | b'a' | b'[') {
+            return Err(could_not_parse_event_error());
+        }
         return Ok(None);
     }
 
@@ -1834,5 +1845,52 @@ mod tests {
     fn test_parse_csi_keyboard_enhancement_flags_rejects_malformed_reply(#[case] reply: &str) {
         // The `u` ends the sequence, so waiting for more bytes would swallow the following input.
         assert!(parse_event(format!("\x1B[?{reply}u").as_bytes(), false).is_err());
+    }
+
+    #[test]
+    fn test_unrecognised_csi_sgr_mouse_final_byte_is_error_not_incomplete() {
+        // SGR mouse sequences end in M or m. Any other final byte
+        // (0x40..=0x7E) still ends the sequence, so returning Ok(None)
+        // wedges the reader and swallows later input, as in #1104.
+        let r = parse_event(b"\x1B[<0;10;20X", false);
+        assert!(
+            r.is_err(),
+            "finished unrecognised CSI < sequence must be Err, got {r:?}"
+        );
+        let r = parse_event(b"\x1B[<0;10;20~", false);
+        assert!(
+            r.is_err(),
+            "finished unrecognised CSI < sequence must be Err, got {r:?}"
+        );
+        // A prefix without a final byte is genuinely incomplete and
+        // must keep waiting for more bytes.
+        let r = parse_event(b"\x1B[<0;10;20", false);
+        assert!(
+            matches!(r, Ok(None)),
+            "incomplete CSI < sequence must be Ok(None), got {r:?}"
+        );
+        let r = parse_event(b"\x1B[<", false);
+        assert!(
+            matches!(r, Ok(None)),
+            "incomplete CSI < sequence must be Ok(None), got {r:?}"
+        );
+    }
+
+    #[test]
+    fn test_csi_sgr_mouse_nan_coordinates_are_one_sequence() {
+        let incomplete = parse_event(b"\x1B[<0;N", true);
+        assert!(matches!(incomplete, Ok(None)), "got {incomplete:?}");
+        let incomplete = parse_event(b"\x1B[<0;NaN;Na", true);
+        assert!(matches!(incomplete, Ok(None)), "got {incomplete:?}");
+        let finished = parse_event(b"\x1B[<0;NaN;NaNm", false);
+        assert!(finished.is_err(), "got {finished:?}");
+    }
+
+    #[test]
+    fn test_csi_sgr_mouse_cut_short_by_another_sequence_is_dropped_with_it() {
+        let incomplete = parse_event(b"\x1B[<0;10\x1B[", true);
+        assert!(matches!(incomplete, Ok(None)), "got {incomplete:?}");
+        let finished = parse_event(b"\x1B[<0;10\x1B[<0;5;5M", false);
+        assert!(finished.is_err(), "got {finished:?}");
     }
 }
