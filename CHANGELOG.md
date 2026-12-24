@@ -123,6 +123,9 @@
   delivers the character on the Alt key release, and it also uses Alt codes for pasted characters
   that the keyboard layout cannot type, so code that handles only key presses dropped them. They
   are now key presses.
+- Fix characters typed with AltGr on Windows, such as `@` on a German keyboard, being reported with
+  Ctrl and Alt. They now have neither, as on Unix (#937). If you strip those modifiers yourself, that
+  still works.
 - Fix Ctrl+letter key events on Windows with non-Latin keyboard layouts such as Russian or Armenian,
   which reported the layout's character (Ctrl+Cyrillic `с`) instead of the letter (Ctrl+`c`).
   Ctrl+letter events now also ignore Caps Lock, as they do on Unix.
