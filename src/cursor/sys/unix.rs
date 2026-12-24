@@ -3,10 +3,7 @@ use std::{
     time::Duration,
 };
 
-use crate::{
-    event::EscapeSequence,
-    query::{Query, QueryBatch, unix::InputTerminal},
-};
+use crate::query::{CursorPosition, QueryBatch, unix::InputTerminal};
 
 /// Returns the cursor position (column, row).
 ///
@@ -38,28 +35,6 @@ pub fn position_to(out: &mut dyn Write) -> io::Result<(u16, u16)> {
     batch.execute_to(out)?.take(position).ok_or_else(|| {
         Error::other("The cursor position could not be read within a normal duration")
     })
-}
-
-/// Device status report 6, `ESC [ 6 n`. The reply is `ESC [ row ; column R`, counted from 1.
-struct CursorPosition;
-
-impl Query for CursorPosition {
-    type Reply = (u16, u16);
-
-    fn request(&self) -> Vec<u8> {
-        b"\x1B[6n".to_vec()
-    }
-
-    fn parse(&self, reply: &EscapeSequence) -> Option<(u16, u16)> {
-        let text = std::str::from_utf8(reply.as_bytes()).ok()?;
-        let (row, column) = text
-            .strip_prefix("\x1B[")?
-            .strip_suffix('R')?
-            .split_once(';')?;
-        let row: u16 = row.parse().ok()?;
-        let column: u16 = column.parse().ok()?;
-        Some((column.saturating_sub(1), row.saturating_sub(1)))
-    }
 }
 
 #[cfg(test)]
