@@ -213,6 +213,7 @@ mod key_event;
 mod modifiers;
 mod mouse;
 mod read_options;
+mod sequence;
 
 #[cfg(feature = "event-stream")]
 pub use stream::EventStream;
@@ -228,6 +229,7 @@ pub use key_event::{KeyEvent, KeyEventKind, KeyEventState};
 pub use modifiers::KeyModifiers;
 pub use mouse::{MouseButton, MouseEvent, MouseEventKind};
 pub use read_options::ReadOptions;
+pub use sequence::{EscapeSequence, SequenceKind};
 
 use crate::event::{filter::EventFilter, internal::InternalEvent};
 use std::time::Duration;
@@ -564,6 +566,9 @@ pub enum Event {
     /// A resize event with new dimensions after resize (columns, rows).
     /// **Note** that resize events can occur in batches.
     Resize(u16, u16),
+    /// An escape sequence that crossterm has no event for, such as the reply to a query that the
+    /// app sent itself. Only sent on Unix.
+    Unknown(EscapeSequence),
 }
 
 impl_is_variant! {
@@ -575,6 +580,7 @@ impl_is_variant! {
         #[cfg(feature = "bracketed-paste")]
         Paste(..) => is_paste,
         Resize(..) => is_resize,
+        Unknown(..) => is_unknown,
     }
 }
 
