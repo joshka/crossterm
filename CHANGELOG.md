@@ -98,6 +98,7 @@
   terminal is closed, instead of using 100% CPU (#793). `EventStream` ends after that error.
 - Fix `cursor::position` and `terminal::supports_keyboard_enhancement` retrying forever on Unix when
   the terminal can't be read (#828, #793).
+- Fix `EventStream` waking the first task that polled it instead of the latest one (#1174).
 - Free the memory used by a large paste on Unix once it has been read.
 - Fix dropping an `EventStream` sometimes leaving its thread waiting for input. Until the next key
   press, `EventStream::new` hung and `event::poll` returned `false`.
