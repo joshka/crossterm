@@ -75,6 +75,26 @@ pub trait Query: 'static {
     fn parse(&self, reply: &EscapeSequence) -> Option<Self::Reply>;
 }
 
+/// Asks for the name and version of the terminal (XTVERSION), such as `kitty(0.36.4)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalVersion;
+
+impl Query for TerminalVersion {
+    type Reply = String;
+
+    fn request(&self) -> Vec<u8> {
+        b"\x1B[>0q".to_vec()
+    }
+
+    fn parse(&self, reply: &EscapeSequence) -> Option<String> {
+        let version = reply
+            .as_bytes()
+            .starts_with(b"\x1BP>|")
+            .then(|| reply.payload())?;
+        String::from_utf8(version[2..].to_vec()).ok()
+    }
+}
+
 /// Sends `query` to the terminal and waits up to `timeout` for the reply.
 ///
 /// Returns `None` if the terminal doesn't support the query, which it usually shows without using up
@@ -94,18 +114,14 @@ pub fn ask<Q: Query>(query: Q, timeout: Duration) -> io::Result<Option<Q::Reply>
 /// ```no_run
 /// use std::time::Duration;
 ///
-/// use crossterm::query::{Query, QueryBatch};
+/// use crossterm::query::{QueryBatch, TerminalVersion};
 ///
-/// fn ask_both<A: Query, B: Query>(
-///     first: A,
-///     second: B,
-/// ) -> std::io::Result<(Option<A::Reply>, Option<B::Reply>)> {
-///     let mut batch = QueryBatch::new(Duration::from_secs(1));
-///     let first = batch.add(first);
-///     let second = batch.add(second);
-///     let mut replies = batch.execute()?;
-///     Ok((replies.take(first), replies.take(second)))
-/// }
+/// let mut batch = QueryBatch::new(Duration::from_secs(1));
+/// let version = batch.add(TerminalVersion);
+/// // Add more queries here.
+/// let mut replies = batch.execute()?;
+/// println!("{:?}", replies.take(version));
+/// # std::io::Result::Ok(())
 /// ```
 ///
 /// A question that every terminal answers is sent last. When its reply comes in, queries that have no
@@ -719,6 +735,25 @@ mod tests {
         let unknown = EscapeSequence::new(SequenceKind::Osc, b"\x1B]11;blue\x07".into(), false);
         let event = reader.read(Some(Duration::ZERO), crate::event::ReadOptions::new())?;
         assert_eq!(event, Some(Event::Unknown(unknown)));
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_version() -> io::Result<()> {
+        let (reader, mut terminal) = terminal()?;
+        let answers = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            write!(terminal, "\x1BP>|kitty(0.36.4)\x1B\\{DEVICE_ATTRIBUTES}").map(|()| terminal)
+        });
+
+        let mut request = Vec::new();
+        let mut batch = QueryBatch::new(TIMEOUT);
+        let version = batch.add(TerminalVersion);
+        let mut replies = unix::execute_raw(&reader, batch, &mut request)?;
+        let _terminal = answers.join().unwrap()?;
+
+        assert_eq!(request, b"\x1B[>0q\x1B[c");
+        assert_eq!(replies.take(version).as_deref(), Some("kitty(0.36.4)"));
         Ok(())
     }
 
