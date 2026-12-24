@@ -61,19 +61,19 @@ pub(crate) fn handle_key_event(
 }
 
 fn handle_surrogate(surrogate_buffer: &mut Option<u16>, new_surrogate: u16) -> Option<char> {
-    match *surrogate_buffer {
-        Some(buffered_surrogate) => {
-            *surrogate_buffer = None;
-            std::char::decode_utf16([buffered_surrogate, new_surrogate])
-                .next()
-                .unwrap()
-                .ok()
-        }
-        None => {
-            *surrogate_buffer = Some(new_surrogate);
-            None
-        }
+    const LOW_SURROGATE_FIRST: u16 = 0xDC00;
+
+    if new_surrogate < LOW_SURROGATE_FIRST {
+        // A high surrogate starts a new character, so replace one that never got its low half.
+        *surrogate_buffer = Some(new_surrogate);
+        return None;
     }
+    // A low surrogate on its own is dropped, so that it can't pair with the next character.
+    let buffered_surrogate = surrogate_buffer.take()?;
+    std::char::decode_utf16([buffered_surrogate, new_surrogate])
+        .next()
+        .unwrap()
+        .ok()
 }
 
 impl From<&ControlKeyState> for KeyModifiers {
@@ -446,6 +446,26 @@ mod tests {
             let press = Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
             assert_eq!(events, [None, None, Some(press), None]);
         }
+    }
+
+    #[test]
+    fn high_surrogate_replaces_an_unpaired_one() {
+        // The first half of an emoji whose second half was lost, then a whole emoji.
+        let mut buffer = None;
+        let events = [0xD83C, 0xD83D, 0xDE00]
+            .map(|unit| handle_key_event(key_record(0, unit, true), &mut buffer));
+        let press = Event::Key(KeyEvent::new(KeyCode::Char('😀'), KeyModifiers::NONE));
+        assert_eq!(events, [None, None, Some(press)]);
+    }
+
+    #[test]
+    fn unpaired_low_surrogate_is_dropped() {
+        // The second half of an emoji whose first half was lost, then a whole emoji.
+        let mut buffer = None;
+        let events = [0xDF08, 0xD83D, 0xDE00]
+            .map(|unit| handle_key_event(key_record(0, unit, true), &mut buffer));
+        let press = Event::Key(KeyEvent::new(KeyCode::Char('😀'), KeyModifiers::NONE));
+        assert_eq!(events, [None, None, Some(press)]);
     }
 
     #[test]
