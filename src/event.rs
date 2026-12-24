@@ -544,6 +544,55 @@ pub fn try_read_with(options: ReadOptions) -> Option<Event> {
     event_reader().try_read(options)
 }
 
+/// Drops what the user has typed, clicked or pasted so far, and returns whether all of it is gone.
+///
+/// Call this right before asking a question where a key typed too early would do harm, such as
+/// whether to delete a file.
+///
+/// This drops [`Event::Key`], [`Event::Mouse`] and `Event::Paste`, including input that crossterm
+/// hasn't read yet. Other events, such as [`Event::Resize`] and [`Event::Unknown`], stay in the
+/// queue for the next [`read`].
+///
+/// The terminal can send one key or paste in several parts. So after dropping a key or a paste, this
+/// waits for a moment without any more, and it waits for a paste to end. The moment is about 20 ms,
+/// or 100 ms after an Esc key, which may be the first half of a key with Alt. Without any input, this
+/// returns at once.
+///
+/// If the input doesn't end within `timeout`, this returns `Ok(false)`, and more old input may
+/// follow. Call this again before you trust a key. A paste that hasn't ended by then is still dropped
+/// as a whole.
+///
+/// This also works while an [`EventStream`](crate::event::EventStream) waits for input. While
+/// another thread is blocked in [`read`] or [`poll`], this returns `Ok(false)` after `timeout`,
+/// unless the `event-stream` feature is enabled.
+///
+/// # Errors
+///
+/// Returns an error if the terminal can't be read.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::{io, time::Duration};
+///
+/// use crossterm::event::{Event, KeyCode, discard_input, read};
+///
+/// fn confirm_delete() -> io::Result<bool> {
+///     if !discard_input(Duration::from_secs(1))? {
+///         return Err(io::Error::new(io::ErrorKind::TimedOut, "input doesn't stop"));
+///     }
+///     println!("Delete the file? (y/n)");
+///     loop {
+///         if let Event::Key(key) = read()? {
+///             return Ok(key.code == KeyCode::Char('y'));
+///         }
+///     }
+/// }
+/// ```
+pub fn discard_input(timeout: Duration) -> std::io::Result<bool> {
+    event_reader().discard_input(timeout)
+}
+
 /// Represents an event.
 ///
 /// New variants may be added in minor releases as crossterm learns to report more of what
@@ -586,6 +635,16 @@ impl_is_variant! {
 }
 
 impl Event {
+    /// Whether the user made this event with the keyboard or the mouse.
+    pub(crate) fn is_input(&self) -> bool {
+        match self {
+            Event::Key(_) | Event::Mouse(_) => true,
+            #[cfg(feature = "bracketed-paste")]
+            Event::Paste(_) => true,
+            _ => false,
+        }
+    }
+
     /// Returns `true` if the event is a key press event.
     ///
     /// This is useful for waiting for any key press event, regardless of the key that was pressed.

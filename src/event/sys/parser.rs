@@ -61,6 +61,8 @@ pub(crate) struct Parser {
     /// When to start counting the time that an unfinished sequence is held.
     held_from: Instant,
     expecting_reply: &'static AtomicBool,
+    /// Whether to drop the input that the unfinished sequence turns out to be.
+    discarding: bool,
     /// Parsed events, and others that must keep their place among them, such as a resize.
     pub(crate) internal_events: VecDeque<InternalEvent>,
 }
@@ -75,6 +77,7 @@ impl Default for Parser {
             last_input: Instant::now(),
             held_from: Instant::now(),
             expecting_reply: &EXPECTING_REPLY,
+            discarding: false,
             // One read is 1024 bytes, and a sequence is about 8 bytes long.
             internal_events: VecDeque::with_capacity(128),
         }
@@ -139,18 +142,45 @@ impl Parser {
     #[cfg(any(windows, test))]
     pub(crate) fn flush(&mut self) {
         if self.framing && self.buffer == [0x1B] {
-            if self.after_escape {
-                self.push_alt_escape();
-            } else {
-                self.release();
-            }
+            self.discard_if_ended(|parser| {
+                if parser.after_escape {
+                    parser.push_alt_escape();
+                } else {
+                    parser.release();
+                }
+            });
         }
     }
 
     /// Whether the start of a sequence is buffered.
-    #[cfg(any(windows, test))]
     pub(crate) fn has_unfinished_sequence(&self) -> bool {
         !self.buffer.is_empty()
+    }
+
+    /// Drops the input in the unfinished sequence, if any, once it ends. Replies are kept.
+    pub(crate) fn discard_unfinished(&mut self) {
+        self.discarding = self.has_unfinished_sequence();
+    }
+
+    /// Runs `step`, and drops the input it produces if it ends a sequence that is being discarded.
+    fn discard_if_ended(&mut self, step: impl FnOnce(&mut Self)) {
+        let discarding = std::mem::take(&mut self.discarding);
+        let kept = self.internal_events.len();
+        step(self);
+        if !discarding {
+            return;
+        }
+        if self.internal_events.len() == kept && self.has_unfinished_sequence() {
+            self.discarding = true;
+            return;
+        }
+        let ended = self.internal_events.split_off(kept);
+        let is_kept = |event: &InternalEvent| {
+            let InternalEvent::Event(event) = event;
+            !event.is_input()
+        };
+        self.internal_events
+            .extend(ended.into_iter().filter(is_kept));
     }
 
     /// Whether the start of a paste is buffered, but not its end.
@@ -178,7 +208,7 @@ impl Parser {
                 self.held_from = now;
                 return;
             }
-            self.release();
+            self.discard_if_ended(Self::release);
         }
     }
 
@@ -188,7 +218,8 @@ impl Parser {
 
     fn push_all(&mut self, bytes: &[u8], more: bool) {
         for (index, &byte) in bytes.iter().enumerate() {
-            self.push(byte, more || index + 1 < bytes.len());
+            let more = more || index + 1 < bytes.len();
+            self.discard_if_ended(|parser| parser.push(byte, more));
         }
     }
 
@@ -431,6 +462,39 @@ mod tests {
 
     use super::*;
     use crate::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    #[rstest]
+    #[case::alt_key(b"\x1B[", b"")]
+    #[case::character(b"\xC3", b"\xA9")]
+    #[case::key(b"\x1B[1;5", b"A")]
+    #[cfg_attr(
+        feature = "bracketed-paste",
+        case::paste(b"\x1B[200~on", b"e\rtwo\x1B[201~")
+    )]
+    fn discarded_input_is_dropped_once_it_ends(#[case] start: &[u8], #[case] end: &[u8]) {
+        let mut parser = Parser::default();
+        parser.advance(start, true);
+        parser.discard_unfinished();
+        parser.advance(end, true);
+        parser.release_expired_at(Instant::now() + KEY_DELAY);
+        parser.advance(b"y", false);
+
+        let key = Event::Key(KeyEvent::from('y'));
+        assert_eq!(parser.next(), Some(InternalEvent::Event(key)));
+        assert_eq!(parser.next(), None);
+    }
+
+    #[test]
+    fn discarding_keeps_a_reply_that_is_still_arriving() {
+        let mut parser = Parser::default();
+        parser.advance(b"\x1B]11;rgb:0/0", false);
+        parser.discard_unfinished();
+        parser.advance(b"/0\x07", false);
+
+        let reply = EscapeSequence::from_bytes(b"\x1B]11;rgb:0/0/0\x07").unwrap();
+        let reply = InternalEvent::Event(Event::Unknown(reply));
+        assert_eq!(parser.next(), Some(reply));
+    }
 
     #[test]
     fn flush_reports_a_lone_escape() {

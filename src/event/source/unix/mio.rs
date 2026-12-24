@@ -180,6 +180,14 @@ impl EventSource for UnixInternalEventSource {
         }
     }
 
+    fn has_unfinished_input(&self) -> bool {
+        self.parser.has_unfinished_sequence()
+    }
+
+    fn discard_unfinished_input(&mut self) {
+        self.parser.discard_unfinished();
+    }
+
     #[cfg(feature = "event-stream")]
     fn waker(&self) -> Waker {
         self.waker.clone()

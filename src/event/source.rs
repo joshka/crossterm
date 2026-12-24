@@ -22,6 +22,12 @@ pub(crate) trait EventSource: Sync + Send {
     /// Returns `Ok(None)` if there's no event available and timeout expires.
     fn try_read(&mut self, timeout: Option<Duration>) -> io::Result<Option<InternalEvent>>;
 
+    /// Whether part of an escape sequence or a character has arrived, but not its end.
+    fn has_unfinished_input(&self) -> bool;
+
+    /// Drops the input in the unfinished sequence, if any, once its end arrives.
+    fn discard_unfinished_input(&mut self);
+
     /// Returns a `Waker` allowing to wake/force the `try_read` method to return `Ok(None)`.
     #[cfg(all(feature = "event-stream", any(unix, windows)))]
     fn waker(&self) -> Waker;

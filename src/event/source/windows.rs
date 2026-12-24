@@ -116,6 +116,15 @@ impl EventSource for WindowsEventSource {
         }
     }
 
+    fn has_unfinished_input(&self) -> bool {
+        self.has_unfinished_sequence()
+    }
+
+    fn discard_unfinished_input(&mut self) {
+        self.parser.discard_unfinished();
+        self.report_parser.discard_unfinished();
+    }
+
     #[cfg(feature = "event-stream")]
     fn waker(&self) -> Waker {
         self.poll.waker()
@@ -588,6 +597,37 @@ mod tests {
         let paste = Event::Paste("a\rb".to_string());
         assert_eq!(source.next_pending_event().unwrap(), Some(paste));
         assert_eq!(source.next_pending_event().unwrap(), None);
+    }
+
+    /// The terminal sends a paste as it is or in key reports, which have a parser of their own.
+    #[test]
+    #[serial]
+    #[cfg(feature = "bracketed-paste")]
+    fn discarded_paste_is_dropped_once_it_ends() {
+        let as_reports = |text: &str| -> String {
+            text.encode_utf16()
+                .map(|unit| format!("\x1b[0;0;{unit};1;0;1_"))
+                .collect()
+        };
+        let (start, end) = ("\x1b[200~one\r", "two\x1b[201~");
+        for (start, end) in [
+            (start.to_string(), end.to_string()),
+            (as_reports(start), as_reports(end)),
+        ] {
+            clear_console_input();
+            let mut source = WindowsEventSource::new().unwrap();
+            source.vt_input = true;
+            source.pending_records = vt_records(&start);
+            assert_eq!(source.try_read(Some(Duration::ZERO)).unwrap(), None);
+            assert!(source.has_unfinished_input());
+
+            source.discard_unfinished_input();
+            source.pending_records = vt_records(&(end + "y"));
+
+            let key = KeyEvent::from('y');
+            assert_eq!(source.next_pending_event().unwrap(), Some(key.into()));
+            assert_eq!(source.next_pending_event().unwrap(), None);
+        }
     }
 
     /// Goes through the console, which turns the keys into reports.

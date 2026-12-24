@@ -19,9 +19,16 @@ use crate::event::source::windows::WindowsEventSource as Source;
 #[cfg(all(feature = "event-stream", any(unix, windows)))]
 use crate::event::sys::Waker;
 use crate::event::{
-    Event, ReadOptions, internal::InternalEvent, source::EventSource, timeout::PollTimeout,
+    Event, KeyCode, ReadOptions, internal::InternalEvent, source::EventSource, timeout::PollTimeout,
 };
 use crate::query::PendingReplies;
+
+/// How long no key may arrive before [`EventReader::discard_input`] takes it that none will.
+const QUIET_TIME: Duration = Duration::from_millis(20);
+
+/// The same after an Esc key. It may be the first half of a key with Alt, and the other half looks
+/// like an answer to the app's question.
+const QUIET_TIME_AFTER_ESC: Duration = Duration::from_millis(100);
 
 /// The reader for the terminal. There can be only one, because input can't be read twice.
 pub(crate) fn event_reader() -> &'static EventReader {
@@ -57,6 +64,9 @@ pub(crate) struct EventReader {
 pub(crate) struct State {
     pub(crate) events: VecDeque<Event>,
     pub(crate) replies: PendingReplies,
+    /// How many threads are in [`EventReader::discard_input`]. They need the source, and any input
+    /// that another thread reads meanwhile is dropped.
+    discarding: usize,
 }
 
 impl EventReader {
@@ -128,6 +138,75 @@ impl EventReader {
         self.update(|_| ());
     }
 
+    /// Drops the input so far, and returns whether it ended in time.
+    pub(crate) fn discard_input(&self, timeout: Duration) -> io::Result<bool> {
+        if cfg!(not(any(unix, windows))) {
+            return Err(unsupported());
+        }
+
+        self.update(|state| {
+            state.discarding += 1;
+            state.events.retain(|event| !event.is_input());
+        });
+        // A thread that is waiting for input has the source. Make it look at `discarding`.
+        #[cfg(all(feature = "event-stream", any(unix, windows)))]
+        if let Some(waker) = &self.waker {
+            let _ = waker.wake();
+        }
+        let result = self.discard_until_quiet(timeout);
+        self.update(|state| state.discarding -= 1);
+        result
+    }
+
+    fn discard_until_quiet(&self, timeout: Duration) -> io::Result<bool> {
+        let deadline = PollTimeout::new(Some(timeout));
+        let Some(mut source) = self.source.try_lock_for(timeout) else {
+            return Ok(false);
+        };
+        let Some(source) = source.as_mut() else {
+            return Err(no_source());
+        };
+
+        let mut quiet = PollTimeout::new(Some(Duration::ZERO));
+        // The parser gave up on a sequence. If the rest of it is only late, it looks like keys.
+        let mut cut_short = false;
+        loop {
+            let unfinished = cut_short || source.has_unfinished_input();
+            let wait = match quiet.leftover() {
+                _ if unfinished => QUIET_TIME,
+                quiet => quiet.unwrap_or_default(),
+            };
+            let wait = deadline.leftover().map_or(wait, |left| left.min(wait));
+            match source.try_read(Some(wait)) {
+                Ok(Some(InternalEvent::Event(event))) => {
+                    let quiet_time = match &event {
+                        Event::Key(key) if key.code == KeyCode::Esc => Some(QUIET_TIME_AFTER_ESC),
+                        // Mouse events arrive whole, and a moving mouse would never be quiet.
+                        Event::Mouse(_) => None,
+                        event => event.is_input().then_some(QUIET_TIME),
+                    };
+                    if quiet_time.is_some() {
+                        quiet = PollTimeout::new(quiet_time);
+                    }
+                    if let Event::Unknown(sequence) = &event {
+                        cut_short |= sequence.is_truncated();
+                    }
+                    self.update(|state| state.add(event));
+                }
+                Ok(None) if quiet.elapsed() && !cut_short && !source.has_unfinished_input() => {
+                    return Ok(true);
+                }
+                Ok(None) if deadline.elapsed() => {
+                    source.discard_unfinished_input();
+                    return Ok(false);
+                }
+                Ok(None) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// Reads the terminal until `ready` returns a value or time is up.
     pub(crate) fn wait_for<T>(
         &self,
@@ -136,10 +215,7 @@ impl EventReader {
     ) -> io::Result<Option<T>> {
         // `PollTimeout` reads the clock, which panics on wasm32-unknown-unknown.
         if cfg!(not(any(unix, windows))) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "reading events is not supported on this platform",
-            ));
+            return Err(unsupported());
         }
 
         let timeout = PollTimeout::new(timeout);
@@ -151,7 +227,11 @@ impl EventReader {
 
             // Whoever has the source needs `state` to release it. So if it's taken, that thread
             // can't notify `changed` before this one waits for it.
-            let Some(mut source) = self.source.try_lock() else {
+            let source = match state.discarding {
+                0 => self.source.try_lock(),
+                _ => None,
+            };
+            let Some(mut source) = source else {
                 let Some(wait) = timeout.leftover() else {
                     self.changed.wait(&mut state);
                     continue;
@@ -165,7 +245,7 @@ impl EventReader {
             drop(state);
             let result = match source.as_mut() {
                 Some(source) => source.try_read(timeout.leftover()),
-                None => Err(io::Error::other("Failed to initialize input reader")),
+                None => Err(no_source()),
             };
             state = self.state.lock();
             drop(source);
@@ -185,6 +265,17 @@ impl EventReader {
     }
 }
 
+fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "reading events is not supported on this platform",
+    )
+}
+
+fn no_source() -> io::Error {
+    io::Error::other("Failed to initialize input reader")
+}
+
 impl State {
     fn has_event(&self, options: ReadOptions) -> bool {
         self.events.iter().any(|event| options.includes(event))
@@ -201,6 +292,9 @@ impl State {
     }
 
     fn add(&mut self, event: Event) {
+        if self.discarding > 0 && event.is_input() {
+            return;
+        }
         if let Some(event) = self.replies.offer(event) {
             self.events.push_back(event);
         }
@@ -213,11 +307,9 @@ mod tests {
     use std::{io::Write, os::unix::net::UnixStream, sync::Arc, thread};
 
     use super::*;
+    use crate::event::{EscapeSequence, SequenceKind};
     #[cfg(unix)]
-    use crate::{
-        event::{KeyCode, KeyEvent},
-        terminal::sys::file_descriptor::FileDesc,
-    };
+    use crate::{event::KeyEvent, terminal::sys::file_descriptor::FileDesc};
 
     const EVENT: Event = Event::Resize(10, 10);
 
@@ -331,6 +423,12 @@ mod tests {
             Ok(self.events.pop_front().map(InternalEvent::Event))
         }
 
+        fn has_unfinished_input(&self) -> bool {
+            false
+        }
+
+        fn discard_unfinished_input(&mut self) {}
+
         #[cfg(all(feature = "event-stream", any(unix, windows)))]
         fn waker(&self) -> Waker {
             #[cfg(unix)]
@@ -426,6 +524,114 @@ mod tests {
         for thread in blocked {
             thread.join().unwrap()?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn discard_input_keeps_other_events() {
+        let key = Event::from(crate::event::KeyEvent::from('a'));
+        let source = FakeSource {
+            events: [key.clone(), Event::FocusLost, key.clone()].into(),
+            error: None,
+        };
+        let reader = EventReader::new(Some(Box::new(source)));
+        reader.update(|state| state.events.extend([key.clone(), EVENT, key]));
+
+        assert!(reader.discard_input(Duration::from_secs(5)).unwrap());
+
+        assert_eq!(reader.try_read(ReadOptions::new()), Some(EVENT));
+        assert_eq!(reader.try_read(ReadOptions::new()), Some(Event::FocusLost));
+        assert_eq!(reader.try_read(ReadOptions::new()), None);
+    }
+
+    /// The rest of the reply may be on its way, and it would look like keys.
+    #[test]
+    fn discard_input_fails_after_a_reply_that_was_cut_short() {
+        let reply = b"\x1B]10;rgb:".to_vec();
+        let reply = EscapeSequence::new(SequenceKind::Osc, reply, true);
+        let source = FakeSource {
+            events: [Event::Unknown(reply)].into(),
+            error: None,
+        };
+        let reader = EventReader::new(Some(Box::new(source)));
+
+        assert!(!reader.discard_input(Duration::from_millis(1)).unwrap());
+        assert!(reader.discard_input(Duration::from_millis(1)).unwrap());
+    }
+
+    /// The Enter key after the paste would answer the app's question.
+    #[cfg(all(unix, feature = "bracketed-paste"))]
+    #[test]
+    fn discard_input_waits_for_the_end_of_a_paste() -> io::Result<()> {
+        let (source, mut terminal) = source()?;
+        let reader = EventReader::new(Some(Box::new(source)));
+
+        terminal.write_all(b"\x1B[200~one")?;
+        let typing = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            terminal.write_all(b"\rtwo\x1B[201~\r")?;
+            io::Result::Ok(terminal)
+        });
+        assert!(reader.discard_input(Duration::from_secs(5))?);
+
+        let mut terminal = typing.join().unwrap()?;
+        terminal.write_all(b"y")?;
+        let event = reader.read(None, ReadOptions::new())?;
+        assert_eq!(event, Some(KeyEvent::from('y').into()));
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "bracketed-paste"))]
+    #[test]
+    fn discard_input_drops_a_paste_that_ends_too_late() -> io::Result<()> {
+        let (source, mut terminal) = source()?;
+        let reader = EventReader::new(Some(Box::new(source)));
+
+        terminal.write_all(b"\x1B[200~one")?;
+        assert!(!reader.discard_input(Duration::from_millis(10))?);
+
+        terminal.write_all(b"\rtwo\x1B[201~y")?;
+        let event = reader.read(None, ReadOptions::new())?;
+        assert_eq!(event, Some(KeyEvent::from('y').into()));
+        Ok(())
+    }
+
+    /// The terminal can send Alt+Y as two writes, and `y` alone would be an answer.
+    #[cfg(unix)]
+    #[test]
+    fn discard_input_waits_for_the_second_half_of_a_key() -> io::Result<()> {
+        let (source, mut terminal) = source()?;
+        let reader = EventReader::new(Some(Box::new(source)));
+
+        terminal.write_all(b"\x1B")?;
+        let typing = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            terminal.write_all(b"y").map(|()| terminal)
+        });
+        assert!(reader.discard_input(Duration::from_secs(5))?);
+
+        let _terminal = typing.join().unwrap()?;
+        let event = reader.read(Some(Duration::ZERO), ReadOptions::new())?;
+        assert_eq!(event, None);
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "event-stream"))]
+    #[test]
+    fn discard_input_works_while_another_thread_waits() -> io::Result<()> {
+        let (source, mut terminal) = source()?;
+        let reader = Arc::new(EventReader::new(Some(Box::new(source))));
+        let waiting = thread::spawn({
+            let reader = reader.clone();
+            move || reader.read(None, ReadOptions::new())
+        });
+        thread::sleep(Duration::from_millis(50));
+
+        assert!(reader.discard_input(Duration::from_secs(5))?);
+
+        terminal.write_all(b"y")?;
+        let event = waiting.join().unwrap()?;
+        assert_eq!(event, Some(KeyEvent::from('y').into()));
         Ok(())
     }
 }
