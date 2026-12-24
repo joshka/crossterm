@@ -56,7 +56,10 @@
 
 use std::{any::Any, fmt, io, marker::PhantomData, time::Duration};
 
-use crate::event::{EscapeSequence, Event};
+use crate::{
+    Command,
+    event::{EscapeSequence, Event},
+};
 
 /// A question for the terminal.
 ///
@@ -95,6 +98,32 @@ impl Query for TerminalVersion {
     }
 }
 
+/// Asks for the cursor position, as (column, row) counted from 0.
+///
+/// [`cursor::position`](crate::cursor::position) does the same without a batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorPosition;
+
+impl Query for CursorPosition {
+    type Reply = (u16, u16);
+
+    fn request(&self) -> Vec<u8> {
+        b"\x1B[6n".to_vec()
+    }
+
+    /// The reply is `ESC [ row ; column R`, counted from 1.
+    fn parse(&self, reply: &EscapeSequence) -> Option<(u16, u16)> {
+        let text = std::str::from_utf8(reply.as_bytes()).ok()?;
+        let (row, column) = text
+            .strip_prefix("\x1B[")?
+            .strip_suffix('R')?
+            .split_once(';')?;
+        let row: u16 = row.parse().ok()?;
+        let column: u16 = column.parse().ok()?;
+        Some((column.saturating_sub(1), row.saturating_sub(1)))
+    }
+}
+
 /// Sends `query` to the terminal and waits up to `timeout` for the reply.
 ///
 /// Returns `None` if the terminal doesn't support the query, which it usually shows without using up
@@ -129,6 +158,9 @@ pub fn ask<Q: Query>(query: Q, timeout: Duration) -> io::Result<Option<Q::Reply>
 /// replies to an earlier batch apart from replies to this one.
 pub struct QueryBatch {
     slots: Vec<Box<dyn AnySlot>>,
+    /// What to send to the terminal.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    request: Vec<u8>,
     #[cfg_attr(not(unix), allow(dead_code))]
     timeout: Duration,
 }
@@ -150,6 +182,7 @@ impl QueryBatch {
     pub fn new(timeout: Duration) -> Self {
         QueryBatch {
             slots: Vec::new(),
+            request: Vec::new(),
             timeout,
         }
     }
@@ -158,11 +191,36 @@ impl QueryBatch {
     ///
     /// Each reply goes to the first query that accepts it and has no reply yet.
     pub fn add<Q: Query>(&mut self, query: Q) -> QueryId<Q> {
+        self.request.extend(query.request());
         self.slots.push(Box::new(Slot { query, reply: None }));
         QueryId {
             index: self.slots.len() - 1,
             query: PhantomData,
         }
+    }
+
+    /// Adds a command to run between the queries, such as [`Print`](crate::style::Print).
+    ///
+    /// This shows what the command did. For example, this measures how wide the terminal draws a
+    /// character:
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    ///
+    /// use crossterm::{query::{CursorPosition, QueryBatch}, style::Print};
+    ///
+    /// let mut batch = QueryBatch::new(Duration::from_secs(1));
+    /// let before = batch.add(CursorPosition);
+    /// batch.queue(Print("👩‍🚀"));
+    /// let after = batch.add(CursorPosition);
+    /// let mut replies = batch.execute()?;
+    /// if let (Some(before), Some(after)) = (replies.take(before), replies.take(after)) {
+    ///     println!("{} columns", after.0.saturating_sub(before.0));
+    /// }
+    /// # std::io::Result::Ok(())
+    /// ```
+    pub fn queue(&mut self, command: impl Command) {
+        self.request.extend(ansi_bytes(&command));
     }
 
     /// Sends the queries to the terminal that input is read from, even if stdout is redirected, and
@@ -236,6 +294,13 @@ impl fmt::Debug for Replies {
     }
 }
 
+fn ansi_bytes(command: &impl Command) -> Vec<u8> {
+    let mut ansi = String::new();
+    // Writing to a `String` can't fail.
+    let _ = command.write_ansi(&mut ansi);
+    ansi.into_bytes()
+}
+
 /// A query and its reply.
 struct Slot<Q: Query> {
     query: Q,
@@ -245,7 +310,6 @@ struct Slot<Q: Query> {
 /// A [`Slot`] for any type of query.
 #[cfg_attr(not(unix), allow(dead_code))]
 trait AnySlot {
-    fn request(&self) -> Vec<u8>;
     /// Returns whether this is the reply.
     fn offer(&mut self, sequence: &EscapeSequence) -> bool;
     fn is_filled(&self) -> bool;
@@ -255,10 +319,6 @@ trait AnySlot {
 }
 
 impl<Q: Query> AnySlot for Slot<Q> {
-    fn request(&self) -> Vec<u8> {
-        self.query.request()
-    }
-
     fn offer(&mut self, sequence: &EscapeSequence) -> bool {
         if self.reply.is_none() {
             self.reply = self.query.parse(sequence);
@@ -398,7 +458,11 @@ pub(crate) mod unix {
     ) -> io::Result<Replies> {
         static RUNNING: Mutex<()> = parking_lot::const_mutex(());
 
-        let QueryBatch { mut slots, timeout } = batch;
+        let QueryBatch {
+            mut slots,
+            mut request,
+            timeout,
+        } = batch;
         let start = Instant::now();
         // One at a time, so that replies can't go to the wrong batch.
         let Some(_running) = RUNNING.try_lock_for(timeout) else {
@@ -411,7 +475,6 @@ pub(crate) mod unix {
         reader.poll(Some(Duration::ZERO), crate::event::ReadOptions::new())?;
 
         let mut waiting = Waiting::start(reader);
-        let mut request: Vec<u8> = slots.iter().flat_map(|slot| slot.request()).collect();
         request.extend(waiting.marker.request());
         out.write_all(&request)?;
         out.flush()?;
@@ -746,6 +809,28 @@ mod tests {
 
         assert_eq!(request, b"\x1B[>0q\x1B[c");
         assert_eq!(replies.take(version).as_deref(), Some("kitty(0.36.4)"));
+        Ok(())
+    }
+
+    #[test]
+    fn commands_run_between_queries() -> io::Result<()> {
+        let (reader, mut terminal) = terminal()?;
+        let answers = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            write!(terminal, "\x1B[3;1R\x1B[3;3R{DEVICE_ATTRIBUTES}").map(|()| terminal)
+        });
+
+        let mut request = Vec::new();
+        let mut batch = QueryBatch::new(TIMEOUT);
+        let before = batch.add(CursorPosition);
+        batch.queue(crate::style::Print("xx"));
+        let after = batch.add(CursorPosition);
+        let mut replies = unix::execute_raw(&reader, batch, &mut request)?;
+        let _terminal = answers.join().unwrap()?;
+
+        assert_eq!(request, b"\x1B[6nxx\x1B[6n\x1B[c");
+        assert_eq!(replies.take(before), Some((0, 2)));
+        assert_eq!(replies.take(after), Some((2, 2)));
         Ok(())
     }
 
