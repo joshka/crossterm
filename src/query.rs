@@ -156,6 +156,22 @@ pub fn ask<Q: Query>(query: Q, timeout: Duration) -> io::Result<Option<Q::Reply>
 /// A question that every terminal answers is sent last. When its reply comes in, queries that have no
 /// reply yet are unsupported, so there is no need to wait for the timeout. It also tells late
 /// replies to an earlier batch apart from replies to this one.
+///
+/// A batch without queries asks only that question. It waits until the terminal has handled everything
+/// sent before it. Do this before starting another program, such as an editor, so that it doesn't
+/// read the replies to queries that your app sent without waiting:
+///
+/// ```no_run
+/// use std::time::Duration;
+///
+/// use crossterm::query::QueryBatch;
+///
+/// let replies = QueryBatch::new(Duration::from_secs(1)).execute()?;
+/// if replies.timed_out() {
+///     println!("The terminal may still send something");
+/// }
+/// # std::io::Result::Ok(())
+/// ```
 pub struct QueryBatch {
     slots: Vec<Box<dyn AnySlot>>,
     /// What to send to the terminal.
@@ -482,7 +498,9 @@ pub(crate) mod unix {
 
         let mut filled_at = None;
         loop {
-            if filled_at.is_none() && slots.iter().all(|slot| slot.is_filled()) {
+            // Without queries, the marker is what the caller waits for.
+            if filled_at.is_none() && !slots.is_empty() && slots.iter().all(|slot| slot.is_filled())
+            {
                 filled_at = Some(start.elapsed());
             }
             // A slow connection can hold up the marker as long as it held up the replies.
@@ -754,6 +772,26 @@ mod tests {
         assert!(recovered >= 3, "only {recovered} of 4 queries worked");
         terminal.set_nonblocking(true)?;
         assert!(terminal.read(&mut [0]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[serial(query)]
+    fn empty_batch_waits_for_earlier_replies() -> io::Result<()> {
+        let (reader, mut terminal) = terminal()?;
+        let answers = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            write!(terminal, "\x1B]4;1;one\x07{DEVICE_ATTRIBUTES}").map(|()| terminal)
+        });
+
+        let answered = unix::execute_raw(&reader, QueryBatch::new(TIMEOUT), &mut Vec::new())?;
+        let earlier_reply = reader.try_read(crate::event::ReadOptions::new());
+        let _terminal = answers.join().unwrap()?;
+        let unanswered = unix::execute_raw(&reader, QueryBatch::new(TIMEOUT), &mut Vec::new())?;
+
+        assert!(!answered.timed_out());
+        assert!(matches!(earlier_reply, Some(Event::Unknown(_))));
+        assert!(unanswered.timed_out());
         Ok(())
     }
 
