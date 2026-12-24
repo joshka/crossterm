@@ -64,8 +64,11 @@
   `Duration::MAX`. Timeouts over 100 million seconds (about three years) now wait indefinitely.
 - Fix `event::poll(Duration::ZERO)` always returning `false` with the `use-dev-tty` feature unless an
   earlier call had already queued a matching event (#839).
-- Fix `event::poll` blocking past its timeout with the `use-dev-tty` feature when the terminal sends
-  an unfinished escape sequence, such as `ESC [` for Alt+`[` (#1223).
+- Fix input on Unix staying unread until the next key press when it arrived together with a resize or
+  a dropped `EventStream` (#1126, #1173), or was longer than one read, such as a large paste (#1142).
+  Affects the default event source, without `use-dev-tty`.
+- Fix `event::poll` blocking past its timeout on Unix when the terminal sends an unfinished escape
+  sequence, such as `ESC [` for Alt+`[` (#1223).
 - Fix F15 to F20 being reported as F13 to F17 on Unix when the terminal sends them as `CSI 28 ~` to
   `CSI 34 ~`, as macOS Terminal does for Shift+F7 to Shift+F12.
 - Reject a `+` in color strings when deserializing with serde, such as `#+f+f+f` or `ansi_(+5)`.

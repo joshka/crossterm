@@ -28,6 +28,9 @@ pub(crate) struct UnixInternalEventSource {
     parser: Parser,
     tty_buffer: [u8; TTY_BUFFER_SIZE],
     tty_fd: FileDesc<'static>,
+    /// Whether the tty has input that can be read without blocking. Mio reports new input once
+    /// (it is edge-triggered), so this must stay set until everything is read.
+    tty_ready: bool,
     signals: Signals,
     #[cfg(feature = "event-stream")]
     waker: Waker,
@@ -58,10 +61,32 @@ impl UnixInternalEventSource {
             parser: Parser::default(),
             tty_buffer: [0u8; TTY_BUFFER_SIZE],
             tty_fd: input_fd,
+            tty_ready: false,
             signals,
             #[cfg(feature = "event-stream")]
             waker,
         })
+    }
+}
+
+impl UnixInternalEventSource {
+    /// Reads from the tty once. The tty can block, so a second read is only safe if input is left.
+    fn read_tty(&mut self) -> io::Result<()> {
+        match self.tty_fd.read(&mut self.tty_buffer) {
+            Ok(read_count) => {
+                let more = read_count == TTY_BUFFER_SIZE;
+                self.parser.advance(&self.tty_buffer[..read_count], more);
+                self.tty_ready = rustix::io::ioctl_fionread(&self.tty_fd).is_ok_and(|n| n > 0);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.tty_ready = false,
+            // Still ready, so the caller reads again.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                self.tty_ready = false;
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -74,7 +99,13 @@ impl EventSource for UnixInternalEventSource {
         let timeout = PollTimeout::new(timeout);
 
         loop {
-            if let Err(e) = self.poll.poll(&mut self.events, timeout.leftover()) {
+            // Check for a resize or a wake even if there is already input to read.
+            let wait = if self.tty_ready {
+                Some(Duration::ZERO)
+            } else {
+                timeout.leftover()
+            };
+            if let Err(e) = self.poll.poll(&mut self.events, wait) {
                 // Mio will throw an interrupted error in case of cursor position retrieval. We need
                 // to retry until it succeeds. Previous versions of Mio (< 0.7)
                 // would automatically retry the poll call if it was interrupted (if EINTR was
@@ -86,63 +117,48 @@ impl EventSource for UnixInternalEventSource {
                 }
             };
 
-            if self.events.is_empty() {
-                // No readiness events = timeout
-                return Ok(None);
-            }
-
+            // Handle every token before returning. Mio doesn't report a skipped one again.
+            let mut resized = false;
+            #[cfg(feature = "event-stream")]
+            let mut woken = false;
             for token in self.events.iter().map(|x| x.token()) {
                 match token {
-                    TTY_TOKEN => {
-                        loop {
-                            match self.tty_fd.read(&mut self.tty_buffer) {
-                                Ok(read_count) => {
-                                    if read_count > 0 {
-                                        self.parser.advance(
-                                            &self.tty_buffer[..read_count],
-                                            read_count == TTY_BUFFER_SIZE,
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    // No more data to read at the moment. We will receive another
-                                    // event
-                                    if e.kind() == io::ErrorKind::WouldBlock {
-                                        break;
-                                    }
-                                    // once more data is available to read.
-                                    else if e.kind() == io::ErrorKind::Interrupted {
-                                        continue;
-                                    }
-                                }
-                            };
-
-                            if let Some(event) = self.parser.next() {
-                                return Ok(Some(event));
-                            }
-                        }
-                    }
+                    TTY_TOKEN => self.tty_ready = true,
                     SIGNAL_TOKEN => {
-                        if self.signals.pending().next() == Some(signal_hook::consts::SIGWINCH) {
-                            let new_size = crate::terminal::size()?;
-                            return Ok(Some(InternalEvent::Event(Event::Resize(
-                                new_size.0, new_size.1,
-                            ))));
-                        }
+                        resized =
+                            self.signals.pending().next() == Some(signal_hook::consts::SIGWINCH);
                     }
                     #[cfg(feature = "event-stream")]
-                    WAKE_TOKEN => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::Interrupted,
-                            "Poll operation was woken up by `Waker::wake`",
-                        ));
-                    }
+                    WAKE_TOKEN => woken = true,
                     _ => unreachable!("Synchronize Evented handle registration & token handling"),
                 }
             }
 
-            // Processing above can take some time, check if timeout expired
-            if timeout.elapsed() {
+            if resized {
+                let (width, height) = crate::terminal::size()?;
+                let resize = InternalEvent::Event(Event::Resize(width, height));
+                self.parser.internal_events.push_back(resize);
+            }
+            if self.tty_ready {
+                self.read_tty()?;
+            }
+
+            // Events that arrived with the wake stay in the parser for the next call.
+            #[cfg(feature = "event-stream")]
+            if woken {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "Poll operation was woken up by `Waker::wake`",
+                ));
+            }
+
+            if let Some(event) = self.parser.next() {
+                return Ok(Some(event));
+            }
+
+            // Read all the waiting input even if time is up, so that a zero timeout can return a
+            // paste that is longer than one read.
+            if !self.tty_ready && timeout.elapsed() {
                 return Ok(None);
             }
         }

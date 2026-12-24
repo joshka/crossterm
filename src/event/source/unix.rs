@@ -12,12 +12,10 @@ pub(crate) use self::mio::UnixInternalEventSource;
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "use-dev-tty")]
-    use std::time::Instant;
     use std::{
         io::{self, Write},
         os::unix::net::UnixStream,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use super::*;
@@ -87,8 +85,6 @@ mod tests {
         Ok(())
     }
 
-    /// The mio source still blocks here (#692).
-    #[cfg(feature = "use-dev-tty")]
     #[test]
     fn unfinished_sequence_does_not_block() -> io::Result<()> {
         let (input, mut terminal) = UnixStream::pair()?;
@@ -108,6 +104,51 @@ mod tests {
         let event = source.try_read(Some(Duration::ZERO))?;
         let expected = Event::Key(KeyCode::Up.into());
         assert_eq!(event, Some(InternalEvent::Event(expected)));
+        Ok(())
+    }
+
+    /// The input is longer than one read, and no more arrives to announce the rest.
+    #[test]
+    fn input_longer_than_one_read_is_not_stranded() -> io::Result<()> {
+        let (input, mut terminal) = UnixStream::pair()?;
+        let mut source =
+            UnixInternalEventSource::from_file_descriptor(FileDesc::Owned(input.into()))?;
+
+        terminal.write_all(&[b'x'; 1024])?;
+        terminal.write_all(b"y")?;
+        for _ in 0..1024 {
+            source.try_read(Some(Duration::ZERO))?;
+        }
+        let event = source.try_read(Some(Duration::ZERO))?;
+
+        let expected = Event::Key(KeyCode::Char('y').into());
+        assert_eq!(event, Some(InternalEvent::Event(expected)));
+        Ok(())
+    }
+
+    #[cfg(feature = "event-stream")]
+    #[test]
+    fn wake_does_not_strand_input_that_arrives_with_it() -> io::Result<()> {
+        let (input, mut terminal) = UnixStream::pair()?;
+        let mut source =
+            UnixInternalEventSource::from_file_descriptor(FileDesc::Owned(input.into()))?;
+
+        source.waker().wake()?;
+        terminal.write_all(b"a")?;
+        // The two sources return the key and the wake in a different order.
+        let results = [
+            source.try_read(Some(Duration::ZERO)),
+            source.try_read(Some(Duration::ZERO)),
+        ];
+
+        let key = InternalEvent::Event(Event::Key(KeyCode::Char('a').into()));
+        let has_key = results
+            .iter()
+            .any(|r| matches!(r, Ok(Some(event)) if *event == key));
+        let has_wake = results
+            .iter()
+            .any(|r| matches!(r, Err(e) if e.kind() == io::ErrorKind::Interrupted));
+        assert!(has_key && has_wake, "{results:?}");
         Ok(())
     }
 }
