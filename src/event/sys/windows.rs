@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crossterm_winapi::{ConsoleMode, Handle};
 
+pub(crate) mod key_report;
 pub(crate) mod parse;
 pub(crate) mod poll;
 #[cfg(feature = "event-stream")]
@@ -91,6 +92,10 @@ pub(crate) fn enable_bracketed_paste() -> io::Result<()> {
         Err(error) if is_no_console(&error) => return Ok(()),
         Err(error) => return Err(error),
     };
+    let in_windows_terminal = std::env::var_os("WT_SESSION").is_some();
+    if !console_marks_pastes(windows_build(), in_windows_terminal) {
+        return Ok(());
+    }
     if current & ENABLE_VIRTUAL_TERMINAL_INPUT != 0 {
         // Already on, either from an earlier call or because the parent process uses it.
         return Ok(());
@@ -102,6 +107,46 @@ pub(crate) fn enable_bracketed_paste() -> io::Result<()> {
         Err(error) => return Err(error),
     }
     Ok(())
+}
+
+/// Whether VT input is worth turning on for pastes.
+///
+/// The console window of Windows 10 neither marks pastes nor sends key reports, so VT input would
+/// only make Shift+Enter arrive as Enter there. Windows Terminal brings its own console, which does
+/// both on any version of Windows.
+#[cfg(feature = "bracketed-paste")]
+fn console_marks_pastes(windows_build: u32, in_windows_terminal: bool) -> bool {
+    /// Windows Server 2022, the first version whose console sends key reports.
+    const FIRST_BUILD_WITH_KEY_REPORTS: u32 = 20348;
+    in_windows_terminal || windows_build >= FIRST_BUILD_WITH_KEY_REPORTS
+}
+
+/// Returns the build number of Windows. `GetVersionEx` reports an older one to most programs.
+#[cfg(feature = "bracketed-paste")]
+fn windows_build() -> u32 {
+    use winapi::um::winnt::OSVERSIONINFOW;
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(version: *mut OSVERSIONINFOW) -> i32;
+    }
+
+    // SAFETY: OSVERSIONINFOW is plain data, so all zero bytes is a valid value.
+    let mut version: OSVERSIONINFOW = unsafe { std::mem::zeroed() };
+    version.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+    // SAFETY: `version` is valid for writes and holds its own size. The call always succeeds.
+    unsafe { RtlGetVersion(&mut version) };
+    version.dwBuildNumber
+}
+
+/// Whether to ask the console for key reports, which carry what VT input loses: key releases and
+/// modifiers such as those of Shift+Enter. See [`key_report`].
+///
+/// If VT input was on already, whoever turned it on also decides about key reports. Turning them
+/// off again could take them away from the parent process.
+#[cfg(feature = "bracketed-paste")]
+pub(crate) fn wants_key_reports() -> bool {
+    PASTE_ENABLED_VT_INPUT.load(Ordering::Acquire)
 }
 
 /// Turns VT input off again if [`enable_bracketed_paste`] turned it on.
@@ -179,6 +224,17 @@ mod tests {
         assert_eq!(captured, 0x01b8);
         assert_eq!(restored, SHELL_MODE);
         assert_eq!(restored_again, SHELL_MODE);
+    }
+
+    #[test]
+    #[cfg(feature = "bracketed-paste")]
+    fn only_the_windows_10_console_does_not_mark_pastes() {
+        const WINDOWS_10: u32 = 19045;
+        const WINDOWS_11: u32 = 22000;
+        assert!(!console_marks_pastes(WINDOWS_10, false));
+        assert!(console_marks_pastes(WINDOWS_10, true));
+        assert!(console_marks_pastes(WINDOWS_11, false));
+        assert!(windows_build() >= 10240);
     }
 
     #[test]

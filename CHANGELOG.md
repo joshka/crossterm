@@ -37,10 +37,10 @@
   the terminal uses the kitty keyboard protocol. Update shortcuts that match the digits, or match
   both if you also support older crossterm versions.
 - While `EnableBracketedPaste` is active on Windows, keys arrive as escape sequences, as on Unix
-  (#1030). Key releases aren't reported by current terminals, Shift+Enter arrives as Enter, and
-  Ctrl+Shift+letter arrives as Ctrl+letter. If your app needs those keys on Windows more than pastes,
-  don't enable bracketed paste there. Always run `DisableBracketedPaste` before exiting, including
-  after a panic, or arrow keys may stop working in the shell.
+  (#1030). crossterm also asks for Win32 input mode, so Shift+Enter, Ctrl+Shift+letter and key
+  releases still work. Always run `DisableBracketedPaste` before exiting, including after a panic,
+  or the shell may get escape sequences instead of keys. The console window of Windows 10 has
+  neither feature, so nothing changes there, and pastes still arrive as keys.
 - Reject `ansi_(value)` and `rgb_(r,g,b)` color strings with missing, extra or misplaced
   parentheses when deserializing with serde, such as `ansi_(5` or `5)ansi_(`. These used to be read
   as valid colors.
