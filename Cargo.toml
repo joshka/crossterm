@@ -52,6 +52,23 @@ osc52 = ["dep:base64"]
 ## Enables OSC 7501 program status reports via [`program_status`]
 osc7501 = ["dep:base64", "events"]
 
+#! ### Deprecated Features
+#!
+#! These do nothing. They only keep crates that ask for them building, and a later breaking release
+#! will remove them, so delete them from your `Cargo.toml`.
+
+## Deprecated: Windows support is always on.
+windows = []
+
+## Deprecated: the `is_*` methods on events are always there.
+derive-more = []
+
+## Deprecated: Unix terminal operations always use rustix.
+libc = []
+
+## Deprecated: this never did anything useful. See `use-dev-tty`.
+filedescriptor = []
+
 [dependencies]
 base64 = { version = "0.23", optional = true }
 bitflags = { version = "2.9" }
