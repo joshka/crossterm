@@ -111,7 +111,7 @@ pub(crate) fn scroll_up(row_count: u16) -> std::io::Result<()> {
         window.top -= count; // move top down
         window.bottom -= count; // move bottom down
 
-        Console::output()?.set_console_info(true, window)?;
+        Console::from(Handle::current_out_handle()?).set_console_info(true, window)?;
     }
     Ok(())
 }
@@ -128,7 +128,7 @@ pub(crate) fn scroll_down(row_count: u16) -> std::io::Result<()> {
         window.top += count; // move top down
         window.bottom += count; // move bottom down
 
-        Console::output()?.set_console_info(true, window)?;
+        Console::from(Handle::current_out_handle()?).set_console_info(true, window)?;
     }
     Ok(())
 }
