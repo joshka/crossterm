@@ -194,7 +194,10 @@ fn get_char_for_key(key_event: &KeyEventRecord) -> Option<char> {
 }
 
 fn parse_key_event_record(key_event: &KeyEventRecord) -> Option<WindowsKeyEvent> {
-    let modifiers = KeyModifiers::from(&key_event.control_key_state);
+    let mut modifiers = KeyModifiers::from(&key_event.control_key_state);
+    if is_alt_gr_text(key_event.u_char, modifiers) {
+        modifiers -= KeyModifiers::CONTROL | KeyModifiers::ALT;
+    }
     let virtual_key_code = key_event.virtual_key_code as i32;
 
     // An Alt key release that carries a u_char value completes an Alt code. The console also
@@ -297,6 +300,19 @@ fn parse_key_event_record(key_event: &KeyEventRecord) -> Option<WindowsKeyEvent>
     }
 
     None
+}
+
+/// Whether AltGr was used to type a character, such as `@` with AltGr+Q on a German keyboard.
+///
+/// Windows reports AltGr as Ctrl+Alt. A real Ctrl+Alt shortcut has no printable character, unless the
+/// layout types one with those keys. Windows Terminal uses the same rule:
+/// <https://github.com/microsoft/terminal/blob/8ca70c978/src/terminal/input/terminalInput.cpp#L379-L388>
+fn is_alt_gr_text(u_char: u16, modifiers: KeyModifiers) -> bool {
+    const SPACE: u16 = 0x20;
+    const DELETE: u16 = 0x7f;
+    modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && u_char > SPACE
+        && u_char != DELETE
 }
 
 /// Returns the ASCII letter for a Ctrl+letter key on any keyboard layout, or `None` for other keys.
@@ -469,6 +485,28 @@ mod tests {
     }
 
     #[test]
+    fn alt_gr_character_has_no_ctrl_or_alt() {
+        let state = LEFT_CTRL_PRESSED | RIGHT_ALT_PRESSED;
+        let german_q = key_record_with_state('Q' as i32, '@' as u16, true, state);
+        let press = Event::Key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE));
+        assert_eq!(handle_key_event(german_q, &mut None), Some(press));
+
+        let polish_a = key_record_with_state('A' as i32, 'ą' as u16, true, state);
+        let press = Event::Key(KeyEvent::new(KeyCode::Char('ą'), KeyModifiers::NONE));
+        assert_eq!(handle_key_event(polish_a, &mut None), Some(press));
+    }
+
+    #[test]
+    fn ctrl_with_right_alt_keeps_both_modifiers() {
+        // Ctrl+Right Alt+Enter types nothing, on any layout.
+        let state = LEFT_CTRL_PRESSED | RIGHT_ALT_PRESSED;
+        let record = key_record_with_state(VK_RETURN, 0, true, state);
+        let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let press = Event::Key(KeyEvent::new(KeyCode::Enter, ctrl_alt));
+        assert_eq!(handle_key_event(record, &mut None), Some(press));
+    }
+
+    #[test]
     fn alt_code_character_is_a_key_press() {
         let event = handle_key_event(key_record(VK_MENU, '€' as u16, false), &mut None);
         let press = Event::Key(KeyEvent::new(KeyCode::Char('€'), KeyModifiers::NONE));
@@ -497,7 +535,6 @@ mod tests {
     #[case::no_character_first_key(0x41, 0, LEFT_CTRL_PRESSED | CAPSLOCK_ON, 'a')]
     #[case::no_character_last_key(0x5a, 0, LEFT_CTRL_PRESSED | CAPSLOCK_ON, 'z')]
     #[case::cyrillic_character(0x43, 'с' as u16, LEFT_CTRL_PRESSED, 'с')]
-    #[case::polish_alt_gr_character(0x41, 'ą' as u16, LEFT_CTRL_PRESSED | RIGHT_ALT_PRESSED, 'ą')]
     fn ctrl_key_reports_character(
         #[case] virtual_key_code: i32,
         #[case] unit: u16,
