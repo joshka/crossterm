@@ -631,7 +631,12 @@ pub(crate) fn parse_csi_special_key_code(buffer: &[u8]) -> io::Result<Option<Int
     // This carries the same key as the `CSI codepoint ; modifiers u` form, so it is parsed as that
     // form.
     if first == MODIFY_OTHER_KEYS {
-        let modifier_mask = next_parsed::<u8>(&mut split)?;
+        // Both forms send 1 plus the sum of the modifiers. The value 8 is Meta here, but Super in the
+        // `CSI u` form, where Meta is 32.
+        let modifier_mask = match next_parsed::<u8>(&mut split)? {
+            mask @ 9..=16 => mask - 8 + 32,
+            mask => mask,
+        };
         let codepoint = next_parsed::<u32>(&mut split)?;
         if split.next().is_some() {
             return Err(could_not_parse_event_error());
@@ -1831,6 +1836,25 @@ mod tests {
                 KeyModifiers::CONTROL | KeyModifiers::SHIFT,
             )))),
         );
+    }
+
+    #[test]
+    fn modify_other_keys_reports_meta() {
+        let keys = [
+            (b"\x1B[27;9;120~", 'x', KeyModifiers::META),
+            (
+                b"\x1B[27;16;88~",
+                'X',
+                KeyModifiers::all() - KeyModifiers::SUPER - KeyModifiers::HYPER,
+            ),
+        ];
+        for (sequence, character, modifiers) in keys {
+            let key = KeyEvent::new(KeyCode::Char(character), modifiers);
+            assert_eq!(
+                parse_event(sequence, false).unwrap(),
+                Some(InternalEvent::Event(Event::Key(key)))
+            );
+        }
     }
 
     #[test]
