@@ -57,6 +57,11 @@
 - Add `cursor::position_to` to send the cursor position query to a caller-chosen writer on Unix
   instead of stdout. `cursor::position` writes to stdout as before, and on Windows `position_to`
   reads the console position and ignores the writer (#1231).
+- Report the Kitty keyboard protocol's *base layout key* as `KeyEvent::base_layout_code`, with a
+  `KeyEvent::with_base_layout_code` builder, so shortcuts can be matched by physical key
+  regardless of the active keyboard layout (#968). Set only when
+  `KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS` is enabled. The field takes no part in
+  `PartialEq`, `Ord` or `Hash`, so comparisons against manually built events keep working (#1074).
 
 ## Changed ⚙️
 
