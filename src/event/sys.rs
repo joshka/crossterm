@@ -3,11 +3,11 @@ pub(crate) use unix::waker::Waker;
 #[cfg(all(windows, feature = "event-stream"))]
 pub(crate) use windows::waker::Waker;
 
-#[cfg(feature = "events")]
+#[cfg(any(unix, windows))]
 pub(crate) mod frame;
-#[cfg(feature = "events")]
+#[cfg(any(unix, windows))]
 pub(crate) mod parse;
-#[cfg(feature = "events")]
+#[cfg(any(unix, windows))]
 pub(crate) mod parser;
 #[cfg(unix)]
 pub(crate) mod unix;

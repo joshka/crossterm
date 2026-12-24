@@ -55,6 +55,7 @@ pub enum SequenceKind {
 }
 
 impl EscapeSequence {
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     pub(crate) fn new(kind: SequenceKind, bytes: Vec<u8>, truncated: bool) -> Self {
         EscapeSequence {
             kind,
