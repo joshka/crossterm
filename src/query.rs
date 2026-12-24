@@ -414,7 +414,7 @@ pub(crate) mod unix {
         event::{
             Event,
             read::{EventReader, event_reader},
-            sys::unix::parser::EXPECTING_REPLY,
+            sys::parser::EXPECTING_REPLY,
         },
         terminal::{
             disable_raw_mode, enable_raw_mode,

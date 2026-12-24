@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::event::{sys::unix::parser::Parser, timeout::PollTimeout};
+use crate::event::{sys::parser::Parser, timeout::PollTimeout};
 use crate::terminal::sys::file_descriptor::FileDesc;
 
 /// Whether `fd` has input that can be read without blocking.

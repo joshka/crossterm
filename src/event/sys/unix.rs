@@ -1,9 +1,2 @@
 #[cfg(feature = "event-stream")]
 pub(crate) mod waker;
-
-#[cfg(feature = "events")]
-pub(crate) mod frame;
-#[cfg(feature = "events")]
-pub(crate) mod parse;
-#[cfg(feature = "events")]
-pub(crate) mod parser;
