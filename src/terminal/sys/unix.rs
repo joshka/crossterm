@@ -25,6 +25,17 @@ pub(crate) fn size() -> io::Result<(u16, u16)> {
 }
 
 pub(crate) fn window_size() -> io::Result<WindowSize> {
+    let mut size = reported_window_size()?;
+    // Serial lines and some terminals inside other programs, such as Emacs eshell, don't know their
+    // size and report 0x0. The user can set these variables to say what it is.
+    if size.columns == 0 && size.rows == 0 {
+        size.columns = size_from_env("COLUMNS");
+        size.rows = size_from_env("LINES");
+    }
+    Ok(size)
+}
+
+fn reported_window_size() -> io::Result<WindowSize> {
     if let Ok(tty) = tty_fd() {
         if let Ok(size) = tcgetwinsize(&tty) {
             return Ok(size.into());
@@ -36,6 +47,11 @@ pub(crate) fn window_size() -> io::Result<WindowSize> {
         .or_else(|_| tcgetwinsize(stdin()))
         .map(WindowSize::from)
         .map_err(io::Error::from)
+}
+
+fn size_from_env(name: &str) -> u16 {
+    let value = std::env::var(name).ok();
+    value.and_then(|value| value.parse().ok()).unwrap_or(0)
 }
 
 impl From<Winsize> for WindowSize {
@@ -311,6 +327,42 @@ pub(crate) mod tests {
         let controlling = tcgetwinsize(File::open("/dev/tty").unwrap()).unwrap();
         assert_eq!(controlling.ws_col, 50);
         assert_eq!(crate::terminal::size().unwrap(), (81, 23));
+
+        println!("terminal size checked");
+    }
+
+    /// Verify that COLUMNS and LINES are used if the terminal reports a size of 0x0, as serial lines
+    /// do.
+    #[test]
+    fn size_uses_environment_when_the_terminal_reports_zero() {
+        let (pty, terminal) = terminal_with_size();
+        let mut size = tcgetwinsize(&terminal).unwrap();
+        (size.ws_col, size.ws_row) = (0, 0);
+        tcsetwinsize(&terminal, size).unwrap();
+        let mut child = child_test("terminal::sys::unix::tests::check_size_from_environment");
+        child
+            .arg("--show-output")
+            .env("COLUMNS", "100")
+            .env("LINES", "40")
+            .stdin(Stdio::from(terminal))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        detach_controlling_terminal(&mut child);
+
+        let output = child.output().unwrap();
+        drop(pty);
+
+        let diagnostics = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(0), "{diagnostics}");
+        let child_ran = diagnostics.contains("terminal size checked");
+        assert!(child_ran, "missing completion marker:\n{diagnostics}");
+    }
+
+    /// Runs only in the isolated child.
+    #[test]
+    #[ignore = "launched by size_uses_environment_when_the_terminal_reports_zero"]
+    fn check_size_from_environment() {
+        assert_eq!(crate::terminal::size().unwrap(), (100, 40));
 
         println!("terminal size checked");
     }
